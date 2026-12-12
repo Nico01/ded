@@ -27,24 +27,13 @@ static void disasm(const Options& o, const Binary& b)
     if (o.syntax)
         d.set_syntax(str_to_opt(o.syntaxt));
 
-    Gap g;
-
     if (o.recursive) {
-        std::map<uint64_t, Analyzer::Address> addr_list = Analyzer::analyze(b, d);
+        Analyzer::Result r = Analyzer::analyze(b, d);
 
-        for (auto& [addr, val] : addr_list)
-            if ((val.type != Analyzer::Address_type::JmpX) && !val.visited) {
-                g.last_addr = rt_disasm(b, d, val, addr_list);
-            }
-
-        //fprintf(stderr, "\n;DEBUG - last address visited: 0x%06lx\n", g.last_addr);
-
-        g.next_addr = b.fsize;
-
-        g.fill_gap(b);
+        rt_print(b, d, r);
 
         if (o.verbose)
-            print_addr_list(addr_list, g.last_addr);
+            print_stats(r);
 
     } else
         ls_disasm(b, d);

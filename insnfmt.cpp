@@ -152,7 +152,7 @@ char *int10h[] = {
 
 static const size_t int21h_count = sizeof(int21h) / sizeof(int21h[0]);
 
-static std::string get_opcodes_str(const cs_insn insn)
+static std::string get_opcodes_str(const cs_insn& insn)
 {
     std::stringstream ss;
 
@@ -169,40 +169,33 @@ void print_insn(const cs_insn insn)
     printf("0x%06" PRIx64 ":\t %-20s\t%s  %s\n", insn.address, opcodes.c_str(), insn.mnemonic, insn.op_str);
 }
 
-bool print_insn_r(const cs_insn insn, const uint8_t r_ah)
+void print_insn_r(const cs_insn& insn, const uint8_t r_ah, bool exit)
 {
-    auto f = [&i = insn](const std::string s)
-    {
-        printf("0x%06" PRIx64 ":\t %-20s\t%s  %s %s", i.address, get_opcodes_str(i).c_str(), i.mnemonic, i.op_str, s.c_str());
-    };
+    std::string comment;
 
     if (insn.id == X86_INS_INT) {
         switch (insn.detail->x86.operands[0].imm) {
+        case 0x20:
+            comment = "; exit()";
+            break;
         case 0x21:
             // Unknown AH (0xff) or a function outside the table: no comment
-            if (r_ah >= int21h_count) {
-                f("\n");
-                return false;
-            }
-
-            if (r_ah == 0x4c) {
-                f(fmt::sprintf("; %s\n========\n", int21h[r_ah]));
-                return true;
-            }
-
-            f(fmt::sprintf("; %s\n", int21h[r_ah]));
-            return false;
-        case 0x20:
-            f("; exit()\n========\n");
-            return true;
+            if (r_ah < int21h_count)
+                comment = fmt::sprintf("; %s", int21h[r_ah]);
+            break;
+        case 0x27:
+            comment = "; Terminate and stay resident";
+            break;
         default:
-            f("\n");
-            return false;
+            break;
         }
     }
 
-    f("\n");
-    return false;
+    printf("0x%06" PRIx64 ":\t %-20s\t%s  %s %s\n", insn.address, get_opcodes_str(insn).c_str(), insn.mnemonic,
+           insn.op_str, comment.c_str());
+
+    if (exit)
+        printf("========\n");
 }
 
 void print_label(const Analyzer::Address &a)

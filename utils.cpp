@@ -42,21 +42,10 @@ void hexdump(const uint8_t *data, uint64_t address, size_t size)
     }
 }
 
-void Gap::fill_gap(const Binary& b)
+void print_stats(const Analyzer::Result& r)
 {
-    if (this->next_addr <= this->last_addr || this->next_addr == b.entry)
-        return;
+    const std::map<uint64_t, Analyzer::Address>& l = r.labels;
 
-    size_t s = this->next_addr - this->last_addr;
-
-    if ( s > 1) {
-        const uint8_t *data = &b.data.at(this->last_addr);
-        hexdump(data, this->last_addr, s);
-    }
-}
-
-void print_addr_list(const std::map<uint64_t, Analyzer::Address>& l, uint64_t last_vaddr)
-{
     fprintf(stderr, "\n\n; Statistics: Address list size %zu\n\n", l.size());
 
     int a = 0, b = 0, c = 0;
@@ -70,9 +59,6 @@ void print_addr_list(const std::map<uint64_t, Analyzer::Address>& l, uint64_t la
     };
 
     for (auto& [addr, val] : l) {
-        if (addr > last_vaddr)
-            continue;
-
         switch (val.type) {
         case Analyzer::Address_type::Start:
             fprintf(stderr, ";\t 0x%06lx: Start function (entry point )\n", addr);
@@ -99,5 +85,14 @@ void print_addr_list(const std::map<uint64_t, Analyzer::Address>& l, uint64_t la
             break;
         }
     }
-    fprintf(stderr, "\n; Reached: %d function - %d branch address - %d conditional branch address\n\n", a + 1, b, c);
+    fprintf(stderr, "\n; Reached: %d function - %d branch address - %d conditional branch address\n", a + 1, b, c);
+
+    size_t bytes = 0;
+
+    for (auto& [addr, in] : r.code)
+        bytes += in.size;
+
+    fprintf(stderr, "; Code: %zu instructions, %zu bytes\n", r.code.size(), bytes);
+    fprintf(stderr, "; Not followed: %zu indirect or out of file branches - %zu paths into the middle of an instruction"
+                    " - %zu paths into invalid opcodes\n\n", r.unresolved, r.overlaps, r.invalid);
 }

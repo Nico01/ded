@@ -22,7 +22,9 @@
 #define DED_ANALYZER_H
 
 #include <map>
+#include <string>
 #include <vector>
+#include <cstdint>
 
 #include "binary.h"
 #include "disassembler.h"
@@ -42,7 +44,7 @@ struct XRef {
 
 struct Address {
     uint64_t value;
-    bool visited;
+    bool visited; // true if an instruction reached by the traversal starts here
     Address_type type;
     std::vector<XRef> xref;
 
@@ -50,7 +52,26 @@ struct Address {
 		: value(a), visited(b), type(t){}
 };
 
-std::map<uint64_t, Analyzer::Address> analyze(const Binary& b, Disasm::Disassembler& d);
+// One instruction reached by the traversal
+struct Insn {
+    uint16_t size;
+    uint8_t ah;   // value of AH at an `int`, 0xff if unknown
+    bool exit;    // the instruction terminates the program
+};
+
+struct Result {
+    std::map<uint64_t, Address> labels; // branch and call targets
+    std::map<uint64_t, Insn> code;      // every instruction reached, by address
+    uint64_t start = 0;                 // first byte of the listing
+    size_t unresolved = 0;              // branches whose target is unknown or outside the file
+    size_t overlaps = 0;                // paths running into the middle of a decoded instruction
+    size_t invalid = 0;                 // paths running into bytes that are not a valid instruction
+};
+
+Result analyze(const Binary& b, Disasm::Disassembler& d);
+
+// Return true if the instruction terminates the program (ah: 0xff if unknown)
+bool is_exit(const cs_insn& insn, uint8_t ah);
 
 
 struct BB { // Basic Block

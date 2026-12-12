@@ -32,7 +32,7 @@ struct Registers {
 };
 
 
-uint64_t rt_disasm(const Binary& b, Disasm::Disassembler& d, Analyzer::Address& a, std::map<uint64_t, Analyzer::Address>& addr_list);
+void rt_print(const Binary& b, Disasm::Disassembler& d, const Analyzer::Result& r);
 void ls_disasm(const Binary& b, Disasm::Disassembler& d);
 
 #endif // DED_CORE_H

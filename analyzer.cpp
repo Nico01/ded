@@ -314,6 +314,12 @@ void track(Values& v, const cs_insn& insn, uint64_t addr, const Binary& b, uint1
                 if (v.r[d].src < 0)
                     v.r[d].src = s;
             }
+            else if (x.operands[1].type == X86_OP_REG && x.operands[1].reg == X86_REG_CS)
+                v.r[d] = Value { true, cs, -1, 1, 0, true };
+            else if (x.operands[1].type == X86_OP_REG && x.operands[1].reg == X86_REG_DS)
+                v.r[d] = v.ds;
+            else if (x.operands[1].type == X86_OP_REG && x.operands[1].reg == X86_REG_ES)
+                v.r[d] = v.es;
             else if (byte_value(v, x.operands[1].reg, byte))
                 set(d, byte);
             else

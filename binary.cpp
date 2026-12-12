@@ -1,5 +1,6 @@
 #include <fstream>
 #include <cstdio>
+#include <cstring>
 
 #include "binary.h"
 
@@ -22,17 +23,22 @@ Binary::Binary(const Options &o)
         exit(EXIT_FAILURE);
     }
 
-    uint8_t *buffer = new uint8_t [fsize];
+    data.resize(fsize);
 
-    f.read(reinterpret_cast<char*>(buffer), fsize);
+    f.read(reinterpret_cast<char*>(data.data()), fsize);
 
-    data.assign(buffer, buffer + fsize);
-
-    delete[] buffer;
+    if (!f) {
+        fprintf(stderr, "Error %s: cannot read file\n", o.filename.c_str());
+        exit(EXIT_FAILURE);
+    }
 
     if (o.mz) {
-        f.seekg (0, f.beg);
-        f.read(reinterpret_cast<char*>(&Header), sizeof(Header));
+        if (fsize < sizeof(Header)) {
+            fprintf(stderr, "%s: File too small for a DOS MZ header\n", o.filename.c_str());
+            exit(EXIT_FAILURE);
+        }
+
+        memcpy(&Header, data.data(), sizeof(Header));
 
         if (Header.signature != MZ_Signature) {
             fprintf(stderr, "%s: File format not recognized\n", o.filename.c_str());
@@ -67,11 +73,16 @@ void Binary::set_entry(const Options &o)
     } else {
         if (o.mz) {
             entry = ((Header.header_paragraphs + Header.cs) << 4) + Header.ip;
-                if (entry > fsize)
+                if (entry >= fsize)
                     entry = 0x1c;
         } else {
             entry = 0;
         }
+    }
+
+    if (entry >= fsize) {
+        fprintf(stderr, "Entry point is outside the file\n");
+        exit(EXIT_FAILURE);
     }
 
 
@@ -80,30 +91,38 @@ void Binary::set_entry(const Options &o)
 void Binary::set_exe_size(const Options &o)
 {
     if (o.mz) {
-        size = Header.blocks_in_file * 512 - (Header.header_paragraphs * 16);
-        if (Header.bytes_in_last_block)
-            size -= (512 - Header.bytes_in_last_block);
+        // Computed step by step: a malformed header must not wrap around
+        size_t image = Header.blocks_in_file * 512;
+        size_t hdr_size = Header.header_paragraphs * 16;
+
+        if (Header.bytes_in_last_block && Header.bytes_in_last_block < 512 && image >= 512)
+            image -= (512 - Header.bytes_in_last_block);
+
+        size = (image > hdr_size) ? image - hdr_size : 0;
+
+        if (size > fsize)
+            size = fsize;
     } else {
         size = fsize;
     }
 }
 
-void Binary::relocate(std::ifstream& f)
+void Binary::relocate(std::ifstream&)
 {
-    size_t rsize = Header.num_relocs * sizeof(Relocation);
+    size_t count = Header.num_relocs;
+    size_t rsize = count * sizeof(Relocation);
 
-    Relocation *reloc = new Relocation[rsize];
+    // The table must lie inside the file, which is already loaded in `data`
+    if (Header.reloc_table_offset > fsize || rsize > fsize - Header.reloc_table_offset) {
+        fprintf(stderr, "Warning: relocation table is outside the file, ignored\n");
+        return;
+    }
 
-    f.seekg (Header.reloc_table_offset, f.beg);
-    f.read(reinterpret_cast<char*>(reloc), rsize);
-
-    for (int i = 0; i < Header.num_relocs; ++i)
-        Reloc.push_back(reloc[i]);
+    Reloc.resize(count);
+    memcpy(Reloc.data(), &data[Header.reloc_table_offset], rsize);
 
     for (auto& x : Reloc)
         RelocationTable.push_back((x.segment << 4) + x.offset);
-
-    delete[] reloc;
 }
 
 void Binary::disp_header() const

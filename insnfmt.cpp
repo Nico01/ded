@@ -150,6 +150,8 @@ char *int10h[] = {
 */
 
 
+static const size_t int21h_count = sizeof(int21h) / sizeof(int21h[0]);
+
 static std::string get_opcodes_str(const cs_insn insn)
 {
     std::stringstream ss;
@@ -177,17 +179,19 @@ bool print_insn_r(const cs_insn insn, const uint8_t r_ah)
     if (insn.id == X86_INS_INT) {
         switch (insn.detail->x86.operands[0].imm) {
         case 0x21:
-            switch (r_ah) {
-            case 0xff:
+            // Unknown AH (0xff) or a function outside the table: no comment
+            if (r_ah >= int21h_count) {
                 f("\n");
                 return false;
-            case 0x4c:
+            }
+
+            if (r_ah == 0x4c) {
                 f(fmt::sprintf("; %s\n========\n", int21h[r_ah]));
                 return true;
-            default:
-                f(fmt::sprintf("; %s\n", int21h[r_ah]));
-                return false;
             }
+
+            f(fmt::sprintf("; %s\n", int21h[r_ah]));
+            return false;
         case 0x20:
             f("; exit()\n========\n");
             return true;

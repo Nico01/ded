@@ -34,10 +34,6 @@ static void disasm(const Options& o, const Binary& b)
 
         for (auto& [addr, val] : addr_list)
             if ((val.type != Analyzer::Address_type::JmpX) && !val.visited) {
-                if ((addr != 0) && (g.last_addr != 0))
-                    if ((addr - g.last_addr) > 0x500) //random value
-                        continue;
-
                 g.last_addr = rt_disasm(b, d, val, addr_list);
             }
 

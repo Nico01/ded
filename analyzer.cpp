@@ -53,8 +53,8 @@ static Analyzer::Address_type get_address_type(csh handle, const cs_insn *insn)
 
 static void search_addr(const Binary& b, Disasm::Disassembler& d, uint64_t address, std::map<uint64_t, Analyzer::Address>& l)
 {
-    size_t size = b.size;
-    const uint8_t *code = &b.data.at(address);
+    const uint8_t *code = &b.data.at(address); // throws if address is outside the file
+    size_t size = b.fsize - address;           // bytes left from address, not the image size
 
     cs_insn *insn = cs_malloc(d.handle);
 

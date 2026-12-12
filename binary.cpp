@@ -46,17 +46,18 @@ Binary::Binary(const Options &o)
             exit(EXIT_FAILURE);
         }
 
-        if (Header.num_relocs)
-            relocate(f);
-
-        if (o.hdr)
-            disp_header();
     }
 
     type = (o.mz ? Bin_type::Exe : Bin_type::Com);
 
-    set_entry(o);
+    set_entry(o); // sets image and org, which relocate() needs
     set_exe_size(o);
+
+    if (o.mz && Header.num_relocs)
+        relocate(f);
+
+    if (o.mz && o.hdr)
+        disp_header();
 
     f.close();
 }
@@ -177,8 +178,12 @@ void Binary::relocate(std::ifstream&)
     Reloc.resize(count);
     memcpy(Reloc.data(), &data[Header.reloc_table_offset], rsize);
 
-    for (auto& x : Reloc)
-        RelocationTable.push_back((x.segment << 4) + x.offset);
+    for (auto& x : Reloc) {
+        uint64_t file = image + (x.segment << 4) + x.offset;
+
+        if (file + 2 <= fsize)
+            reloc.insert(file);
+    }
 }
 
 void Binary::disp_header() const
@@ -204,9 +209,9 @@ void Binary::disp_header() const
         for (auto& x : Reloc)
             fprintf(stderr, "\t0x%04x:0x%04x\n", x.offset, x.segment);
 
-        fprintf(stderr, "Relocated address:\n");
-        for (auto& x : RelocationTable)
-            fprintf(stderr, "\t0x%06x\n", x);
+        fprintf(stderr, "Relocated words (file offsets):\n");
+        for (auto& x : reloc)
+            fprintf(stderr, "\t0x%06lx\n", x);
 
         fprintf(stderr, "_________________________________________\n\n");
     }

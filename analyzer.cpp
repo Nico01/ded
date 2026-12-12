@@ -202,10 +202,13 @@ struct Value {
     int src = -1;      // register this is derived from, -1 if none
     uint16_t scale = 1;
     uint16_t add = 0;
+    bool segment = false; // a segment of the program, from a relocated word
 };
 
 struct Values {
     Value r[8];
+    Value ds; // segment registers, when known
+    Value es;
 
     void clear() { *this = Values(); }
 };
@@ -267,7 +270,7 @@ bool imm_value(const cs_x86_op& op, uint16_t& out)
 }
 
 // Track what the registers hold. Anything not understood makes them unknown.
-void track(Values& v, const cs_insn& insn)
+void track(Values& v, const cs_insn& insn, uint64_t addr, const Binary& b, uint16_t cs)
 {
     const cs_x86& x = insn.detail->x86;
     uint16_t imm;
@@ -284,14 +287,14 @@ void track(Values& v, const cs_insn& insn)
         Value old = v.r[i];
         v.r[i] = Value { old.known, static_cast<uint16_t>(old.value * factor),
                          old.src < 0 ? i : old.src, static_cast<uint16_t>(old.scale * factor),
-                         static_cast<uint16_t>(old.add * factor) };
+                         static_cast<uint16_t>(old.add * factor), false };
     };
 
     auto offset = [&](int i, uint16_t delta)
     {
         Value old = v.r[i];
         v.r[i] = Value { old.known, static_cast<uint16_t>(old.value + delta), old.src, old.scale,
-                         static_cast<uint16_t>(old.add + delta) };
+                         static_cast<uint16_t>(old.add + delta), false };
     };
 
     if (x.op_count == 2 && x.operands[0].type == X86_OP_REG && reg_index(x.operands[0].reg) >= 0) {
@@ -300,8 +303,11 @@ void track(Values& v, const cs_insn& insn)
 
         switch (insn.id) {
         case X86_INS_MOV:
-            if (imm_value(x.operands[1], imm))
+            if (imm_value(x.operands[1], imm)) {
                 set(d, imm);
+                // DOS adds the load segment to this word: it is a segment
+                v.r[d].segment = b.reloc.count(addr + insn.size - 2) != 0;
+            }
             else if (s >= 0) {
                 v.r[d] = v.r[s];
 
@@ -355,6 +361,44 @@ void track(Values& v, const cs_insn& insn)
             break;
         default:
             break;
+        }
+    }
+
+    if (insn.id == X86_INS_MOV && x.op_count == 2 && x.operands[0].type == X86_OP_REG &&
+        x.operands[1].type == X86_OP_REG) {
+        unsigned int dst = x.operands[0].reg;
+        unsigned int src = x.operands[1].reg;
+        int s = reg_index(src);
+        int d = reg_index(dst);
+
+        if (dst == X86_REG_DS || dst == X86_REG_ES) {
+            Value& seg = dst == X86_REG_DS ? v.ds : v.es;
+
+            if (s >= 0 && v.r[s].known && v.r[s].segment)
+                seg = v.r[s];
+            else if (src == X86_REG_CS)
+                seg = Value { true, cs, -1, 1, 0, true };
+            else
+                seg = Value();
+
+            return;
+        }
+
+        if (d >= 0 && (src == X86_REG_DS || src == X86_REG_ES || src == X86_REG_CS)) {
+            const Value& seg = src == X86_REG_DS ? v.ds : src == X86_REG_ES ? v.es : Value();
+
+            v.r[d] = src == X86_REG_CS ? Value { true, cs, -1, 1, 0, true } : seg;
+            return;
+        }
+    }
+
+    // push seg / pop reg, and the other way round
+    if (x.op_count == 1 && x.operands[0].type == X86_OP_REG) {
+        unsigned int reg = x.operands[0].reg;
+
+        if (insn.id == X86_INS_POP && (reg == X86_REG_DS || reg == X86_REG_ES)) {
+            (reg == X86_REG_DS ? v.ds : v.es) = Value();
+            return;
         }
     }
 
@@ -448,6 +492,8 @@ uint16_t read16(const Binary& b, uint64_t file)
 }
 
 // Follow an indirect branch through a jump table. Returns the entries added.
+uint16_t read16(const Binary& b, uint64_t file);
+
 size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
                     const cs_insn& insn, uint64_t addr, const Values& v, const std::vector<Past>& past,
                     Analyzer::Insn& in)
@@ -463,9 +509,35 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     if (entry != 2 && entry != 4)
         return 0;
 
-    // A table in DS cannot be read: DS is not known. A CS override can.
-    if (m.segment != X86_REG_INVALID && m.segment != X86_REG_CS)
+    // Which segment the table is in. Without an override it is DS, except
+    // when BP is involved and it is SS.
+    uint16_t seg;
+    bool assumed = false;
+
+    if (m.segment == X86_REG_CS) {
+        seg = in.seg;
+    } else if (m.segment == X86_REG_DS || m.segment == X86_REG_INVALID) {
+        if (m.base == X86_REG_BP || m.index == X86_REG_BP)
+            return 0; // SS, which is not tracked
+
+        if (b.type == Bin_type::Com)
+            seg = 0; // DS = CS in a .COM
+        else if (v.ds.known)
+            seg = v.ds.value;
+        else {
+            // DS is not known. Tables in the code segment are common enough
+            // to be worth trying, and the note says it is an assumption.
+            seg = in.seg;
+            assumed = true;
+        }
+    } else if (m.segment == X86_REG_ES) {
+        if (!v.es.known)
+            return 0;
+
+        seg = v.es.value;
+    } else {
         return 0;
+    }
 
     int first = reg_index(m.base);
     int second = reg_index(m.index);
@@ -475,15 +547,16 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     if (first < 0 && second < 0) {
         return 0;
     } else if (second < 0) {
-        // [bx + table]: the register is the index, the displacement the table.
-        // With no displacement it holds the address of the entry instead.
+        // [bx + table]: the register is the index, the displacement the table,
+        // which may well be at offset 0. A register that is not scaled holds
+        // the address of the entry instead.
         scaled = first;
 
-        if (table == 0) {
+        if (v.r[scaled].scale != entry) {
             if (!v.r[scaled].known)
                 return 0;
 
-            table = v.r[scaled].value;
+            table = (table + v.r[scaled].value) & 0xffff;
         }
     } else if (first < 0) {
         scaled = second;
@@ -502,7 +575,6 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     if (idx.scale != entry)
         return 0;
 
-    uint16_t seg = in.seg; // the table sits in the code segment, or in DS
     uint64_t file;
 
     if (!b.to_file(seg, static_cast<uint16_t>(table + idx.add), file))
@@ -547,9 +619,10 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     if (targets.empty() || (!checked && targets.size() < 2))
         return 0;
 
-    char note[96];
-    snprintf(note, sizeof(note), "; jump table at %s, %zu entries%s", b.addr_str(seg, table + idx.add).c_str(),
-             targets.size(), checked ? "" : " (no range check, guessed)");
+    char note[160];
+    snprintf(note, sizeof(note), "; jump table at %s, %zu entries%s%s", b.addr_str(seg, table + idx.add).c_str(),
+             targets.size(), checked ? "" : " (no range check, guessed)",
+             assumed ? " (DS unknown, table assumed in the code segment)" : "");
     in.note = note;
 
     Analyzer::Address_type type = (insn.id == X86_INS_CALL || insn.id == X86_INS_LCALL)
@@ -564,6 +637,74 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     r.table_entries += targets.size();
 
     return targets.size();
+}
+
+// A far branch or call through a pointer in the data: `lcall [ptr]`, or
+// `call dword ptr [bx]` with bx known. The segment word is relocated, which
+// is what makes the pointer recognisable.
+bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
+                const cs_insn& insn, uint64_t addr, const Values& v, Analyzer::Insn& in)
+{
+    const cs_x86& x = insn.detail->x86;
+
+    if (b.type != Bin_type::Exe || x.op_count != 1 || x.operands[0].type != X86_OP_MEM ||
+        x.operands[0].size != 4)
+        return false;
+
+    const x86_op_mem& m = x.operands[0].mem;
+    uint32_t off = static_cast<uint32_t>(m.disp) & 0xffff;
+    int base = reg_index(m.base);
+    int index = reg_index(m.index);
+
+    if (base >= 0) {
+        if (!v.r[base].known)
+            return false;
+
+        off = (off + v.r[base].value) & 0xffff;
+    }
+
+    if (index >= 0) {
+        if (!v.r[index].known)
+            return false;
+
+        off = (off + v.r[index].value) & 0xffff;
+    }
+
+    uint16_t seg;
+
+    if (m.segment == X86_REG_CS)
+        seg = in.seg;
+    else if (m.segment == X86_REG_ES && v.es.known)
+        seg = v.es.value;
+    else if ((m.segment == X86_REG_DS || m.segment == X86_REG_INVALID) && v.ds.known)
+        seg = v.ds.value;
+    else
+        return false;
+
+    uint64_t file;
+
+    if (!b.to_file(seg, static_cast<uint16_t>(off), file) || file + 4 > b.fsize)
+        return false;
+
+    if (!b.reloc.count(file + 2)) // the segment word must be relocated
+        return false;
+
+    Loc target { read16(b, file + 2), read16(b, file) };
+    uint64_t to;
+
+    if (!b.to_file(target.seg, target.off, to))
+        return false;
+
+    char note[160];
+    snprintf(note, sizeof(note), "; far pointer at %s -> %s", b.addr_str(seg, off).c_str(),
+             b.addr_str(target.seg, target.off).c_str());
+    in.note = note;
+
+    add_label(r, handle, insn, addr, in.seg, target, to,
+              insn.id == X86_INS_LCALL ? Analyzer::Address_type::Call : Analyzer::Address_type::Jump);
+    work.push_back(target);
+
+    return true;
 }
 
 // Recompute the value of AH at every `int` now that all the labels are known,
@@ -593,7 +734,7 @@ bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>&
             continue;
 
         reg.set_reg(*insn);
-        track(values, *insn);
+        track(values, *insn, addr, b, in.seg);
 
         Flow f = get_flow(handle, insn);
 
@@ -618,7 +759,8 @@ bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>&
 
             if (!get_target(b, *insn, in.seg, target, file)) {
                 if (in.note.empty() &&
-                    follow_table(b, handle, r, work, *insn, addr, values, past, in) > 0)
+                    (follow_table(b, handle, r, work, *insn, addr, values, past, in) > 0 ||
+                     follow_far(b, handle, r, work, *insn, addr, values, in)))
                     changed = true;
 
                 if (in.note.empty())
@@ -680,6 +822,27 @@ Analyzer::Result Analyzer::analyze(const Binary& b, Disasm::Disassembler& d)
 
     std::vector<bool> owned(b.fsize, false); // bytes that belong to a decoded instruction
     std::deque<Loc> work { Loc { b.entry_seg, b.entry_off } };
+
+    // A relocated word with a word before it is a far pointer in the data:
+    // a function pointer table, a handler, a vtable. Follow it.
+    for (uint64_t file : b.reloc) {
+        if (file < b.image + 2)
+            continue;
+
+        Loc target { read16(b, file), read16(b, file - 2) };
+        uint64_t to;
+
+        if (!b.to_file(target.seg, target.off, to) || to == b.entry)
+            continue;
+
+        auto [it, ok] = r.labels.try_emplace(to, Analyzer::Address(to, target.seg, target.off, false,
+                                                                    Analyzer::Address_type::Call));
+
+        uint32_t linear = b.to_linear(file - 2);
+        it->second.xref.push_back(Analyzer::XRef(file - 2, linear >> 4, linear & 0xf, 0, "far pointer"));
+        work.push_back(target);
+        ++r.far_ptrs;
+    }
 
     do {
         explore(b, d.handle, r, owned, work);

@@ -1,6 +1,7 @@
 #ifndef DED_BINARY_H
 #define DED_BINARY_H
 
+#include <set>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -37,6 +38,10 @@ public:
     uint32_t to_linear(uint64_t file) const { return file - image + org; }
     std::string addr_str(uint16_t seg, uint16_t off) const;
 
+    // File offsets of the words DOS adds the load segment to. A word listed
+    // here holds a segment; the word before it, if any, is its offset.
+    std::set<uint64_t> reloc;
+
     int get_paragraphs() const {
         return Header.header_paragraphs;
     }
@@ -62,7 +67,6 @@ private:
     } Header;
 
     std::vector<Relocation> Reloc;
-    std::vector<uint32_t> RelocationTable;
 
     void set_entry(const Options &o);
     void set_exe_size(const Options &o);

@@ -77,6 +77,7 @@ struct Result {
     size_t unresolved = 0;              // branches whose target is unknown or outside the file
     size_t tables = 0;                  // jump tables resolved
     size_t table_entries = 0;           // entries followed through them
+    size_t far_ptrs = 0;                // far pointers found in the data
     size_t overlaps = 0;                // paths running into the middle of a decoded instruction
     size_t invalid = 0;                 // paths running into bytes that are not a valid instruction
 };

@@ -23,12 +23,14 @@ struct Registers {
 //    uint16_t es, cs, ss, ds;
 
     bool ah_known = false; // false until a `mov ah/ax, imm` is seen
+    bool al_known = false; // false until a `mov al/ax, imm` is seen
 
     void set_reg(const cs_insn& insn);
-    void invalidate() { ah_known = false; }
+    void invalidate() { ah_known = al_known = false; }
 
     // 0xff means "unknown" to print_insn_r
     uint8_t ah_value() const { return ah_known ? ah : 0xff; }
+    int al_value() const { return al_known ? al : -1; }
 };
 
 

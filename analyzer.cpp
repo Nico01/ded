@@ -707,6 +707,104 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
     return true;
 }
 
+
+// DOS calls that take a pointer in DS:DX. With AH, DX and DS known, the
+// string they point at can be marked as such, and a handler installed with
+// AH=25h is code that nothing else reaches. Returns true if new code was
+// queued, so the traversal has to run again.
+bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uint64_t addr,
+                Analyzer::Insn& in, uint8_t ah, int al, const Values& v)
+{
+    uint16_t seg;
+
+    if (b.type == Bin_type::Com)
+        seg = 0; // DS = CS in a .COM
+    else if (v.ds.known)
+        seg = v.ds.value;
+    else
+        return false;
+
+    if (!v.r[2].known) // DX
+        return false;
+
+    uint16_t off = v.r[2].value;
+    uint64_t file;
+
+    if (!b.to_file(seg, off, file))
+        return false;
+
+    if (ah == 0x25) { // set interrupt vector: DS:DX is the handler, AL the vector
+        if (al < 0)
+            return false;
+
+        auto [it, ok] = r.labels.try_emplace(file, Analyzer::Address(file, seg, off, false,
+                                                                     Analyzer::Address_type::Handler));
+
+        if (!ok && it->second.type != Analyzer::Address_type::Start &&
+            it->second.type != Analyzer::Address_type::Call)
+            it->second.type = Analyzer::Address_type::Handler;
+
+        if (it->second.vector < 0)
+            it->second.vector = al;
+
+        char what[32];
+        snprintf(what, sizeof(what), "set int 0x%02x vector", al);
+        it->second.xref.push_back(Analyzer::XRef(addr, in.seg, in.off, X86_INS_INT, what));
+
+        char note[96];
+        snprintf(note, sizeof(note), "; int 0x%02x handler at %s", al, b.addr_str(seg, off).c_str());
+        in.note = note;
+
+        work.push_back(Loc { seg, off });
+        ++r.handlers;
+        return true;
+    }
+
+    // AH=09h prints a '$'-terminated string; the file and directory calls
+    // take a NUL-terminated name.
+    uint8_t term;
+    const char *what;
+
+    switch (ah) {
+    case 0x09: term = '$'; what = "string"; break;
+    case 0x39: case 0x3a: case 0x3b: // mkdir, rmdir, chdir
+    case 0x3c: case 0x3d:            // create, open
+    case 0x41: case 0x43:            // delete, get/set attributes
+    case 0x4e: case 0x5b:            // find first, create new file
+        term = 0; what = "filename"; break;
+    default:
+        return false;
+    }
+
+    // The string ends at the terminator, at the end of the segment, or at the
+    // end of the file. Bytes that are not text mean DX was not a string.
+    uint64_t limit = std::min<uint64_t>(b.fsize, file + (0x10000 - off));
+    uint64_t end = file;
+
+    while (end < limit && b.data[end] != term) {
+        uint8_t c = b.data[end];
+
+        if (!(c >= 0x20 && c < 0x7f) && c != '\r' && c != '\n' && c != '\t')
+            return false;
+
+        ++end;
+    }
+
+    if (end >= limit || end == file)
+        return false;
+
+    size_t len = end - file + 1; // including the terminator
+    auto [it, ok] = r.strings.try_emplace(file, Analyzer::Str { seg, off, len });
+
+    if (!ok && len > it->second.len)
+        it->second.len = len;
+
+    char note[96];
+    snprintf(note, sizeof(note), "; %s at %s", what, b.addr_str(seg, off).c_str());
+    in.note = note;
+    return false;
+}
+
 // Recompute the value of AH at every `int` now that all the labels are known,
 // and resolve indirect branches through jump tables. A label found after its
 // instruction was decoded makes the registers unknown there: if that turns an
@@ -751,6 +849,10 @@ bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>&
 
             in.ah = ah;
             in.exit = exit;
+
+            if (insn->detail->x86.operands[0].imm == 0x21 && in.note.empty() &&
+                follow_dos(b, r, work, addr, in, ah, reg.al_value(), values))
+                changed = true;
         }
 
         if (f.call || f.branch) {
@@ -768,10 +870,19 @@ bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>&
             }
         }
 
-        // DOS/BIOS services and subroutines can return anything
+        // DOS/BIOS services and subroutines can return anything in the
+        // general registers. Segment registers survive an `int` (DOS and
+        // the BIOS preserve them), but not a call.
         if (insn->id == X86_INS_INT || f.call) {
             reg.invalidate();
+            Value ds = values.ds;
+            Value es = values.es;
             values.clear();
+
+            if (insn->id == X86_INS_INT) {
+                values.ds = ds;
+                values.es = es;
+            }
         }
 
         Past p { in.off, insn->id, insn->size, insn->detail->x86.op_count, {} };

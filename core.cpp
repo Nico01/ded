@@ -11,19 +11,25 @@ static bool is_ah_or_ax(unsigned int r)
     return r == X86_REG_AH || r == X86_REG_AX || r == X86_REG_EAX;
 }
 
-// Return true if the instruction writes AH, explicitly or implicitly
-static bool writes_ah(const cs_insn& insn)
+static bool is_al_or_ax(unsigned int r)
+{
+    return r == X86_REG_AL || r == X86_REG_AX || r == X86_REG_EAX;
+}
+
+// Return true if the instruction writes the register, explicitly or implicitly
+template <typename Pred>
+static bool writes_reg(const cs_insn& insn, Pred pred)
 {
     const cs_detail *d = insn.detail;
 
     for (int i = 0; i < d->regs_write_count; ++i)
-        if (is_ah_or_ax(d->regs_write[i]))
+        if (pred(d->regs_write[i]))
             return true;
 
     for (int i = 0; i < d->x86.op_count; ++i) {
         const cs_x86_op& op = d->x86.operands[i];
 
-        if (op.type == X86_OP_REG && (op.access & CS_AC_WRITE) && is_ah_or_ax(op.reg))
+        if (op.type == X86_OP_REG && (op.access & CS_AC_WRITE) && pred(op.reg))
             return true;
     }
 
@@ -39,8 +45,11 @@ void Registers::set_reg(const cs_insn& insn)
     // that writes AH just makes its value unknown.
     if (insn.id != X86_INS_MOV || x.op_count != 2 ||
         x.operands[0].type != X86_OP_REG || x.operands[1].type != X86_OP_IMM) {
-        if (writes_ah(insn))
+        if (writes_reg(insn, is_ah_or_ax))
             this->ah_known = false;
+
+        if (writes_reg(insn, is_al_or_ax))
+            this->al_known = false;
 
         return;
     }
@@ -52,6 +61,7 @@ void Registers::set_reg(const cs_insn& insn)
             switch (insn.detail->x86.operands[0].reg) {
             case X86_REG_AL:
                 this->al = value;
+                this->al_known = true;
                 break;
             case X86_REG_AH:
                 this->ah = value;
@@ -60,6 +70,7 @@ void Registers::set_reg(const cs_insn& insn)
             case X86_REG_AX:
                 this->ax = value;
                 this->ah_known = true;
+                this->al_known = true;
                 break;
             case X86_REG_BL:
                 this->bl = value;
@@ -97,9 +108,34 @@ void Registers::set_reg(const cs_insn& insn)
 }
 
 
+// A string the analysis recognised, printed as text instead of hex
+static void print_string(const Binary& b, uint64_t from, const Analyzer::Str& str, uint64_t to)
+{
+    printf("\n; str_%s: \"", b.addr_str(str.seg, str.off).c_str());
+
+    for (uint64_t i = from; i < to; ++i) {
+        uint8_t c = b.data[i];
+
+        switch (c) {
+        case '\r': printf("\\r"); break;
+        case '\n': printf("\\n"); break;
+        case '\t': printf("\\t"); break;
+        case '"': printf("\\\""); break;
+        case '\\': printf("\\\\"); break;
+        default:
+            if (c >= 0x20 && c < 0x7f)
+                putchar(c);
+            else
+                printf("\\x%02x", c);
+        }
+    }
+
+    printf("\"\n");
+}
+
 // Print bytes [from, to) of the file as data. Data has no segment of its own:
 // it is shown relative to the nearest code segment that can address it.
-static void dump_data(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, uint64_t to)
+static void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, uint64_t to)
 {
     while (from < to) {
         uint32_t linear = b.to_linear(from);
@@ -125,6 +161,25 @@ static void dump_data(const Binary& b, const std::set<uint16_t>& segs, uint64_t 
     }
 }
 
+static void dump_data(const Binary& b, const Analyzer::Result& r, uint64_t from, uint64_t to)
+{
+    while (from < to) {
+        auto it = r.strings.lower_bound(from);
+
+        if (it == r.strings.end() || it->first >= to) {
+            dump_hex(b, r.segs, from, to);
+            return;
+        }
+
+        if (it->first > from)
+            dump_hex(b, r.segs, from, it->first);
+
+        uint64_t end = std::min(to, it->first + it->second.len);
+        print_string(b, it->first, it->second, end);
+        from = end;
+    }
+}
+
 // Print the result of the analysis: the instructions reached by the traversal
 // as code, everything in between as data.
 void rt_print(const Binary& b, Disasm::Disassembler& d, const Analyzer::Result& r)
@@ -135,7 +190,7 @@ void rt_print(const Binary& b, Disasm::Disassembler& d, const Analyzer::Result& 
 
     for (auto& [address, in] : r.code) {
         if (address > pos)
-            dump_data(b, r.segs, pos, address);
+            dump_data(b, r, pos, address);
 
         auto label = r.labels.find(address);
 
@@ -153,7 +208,7 @@ void rt_print(const Binary& b, Disasm::Disassembler& d, const Analyzer::Result& 
     }
 
     if (b.fsize > pos)
-        dump_data(b, r.segs, pos, b.fsize);
+        dump_data(b, r, pos, b.fsize);
 
     cs_free(insn, 1);
 }

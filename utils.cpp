@@ -70,6 +70,11 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
             f(val);
             a += (val.visited ? 1 : 0);
             break;
+        case Analyzer::Address_type::Handler:
+            fprintf(stderr, ";\t %s: int 0x%02x handler         \t(visited: %s)\n",
+                bin.addr_str(val.seg, val.off).c_str(), val.vector, val.visited ? "true" : "false");
+            f(val);
+            break;
         case Analyzer::Address_type::Jump:
             fprintf(stderr, ";\t %s: branch address            \t(visited: %s)\n",
                 bin.addr_str(val.seg, val.off).c_str(), val.visited ? "true" : "false");
@@ -96,6 +101,7 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
     fprintf(stderr, "; Code: %zu instructions, %zu bytes\n", r.code.size(), bytes);
     fprintf(stderr, "; Jump tables: %zu, %zu entries followed - far pointers in the data: %zu\n",
             r.tables, r.table_entries, r.far_ptrs);
+    fprintf(stderr, "; Strings: %zu - interrupt handlers installed: %zu\n", r.strings.size(), r.handlers);
     fprintf(stderr, "; Not followed: %zu indirect or out of file branches - %zu paths into the middle of an instruction"
                     " - %zu paths into invalid opcodes\n\n", r.unresolved, r.overlaps, r.invalid);
 }

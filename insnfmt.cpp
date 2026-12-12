@@ -193,6 +193,8 @@ void print_insn_r(const cs_insn& insn, const std::string& addr, const uint8_t r_
 
     if (comment.empty())
         comment = note;
+    else if (!note.empty())
+        comment += "," + note.substr(1); // "; Display string, string at ..."
 
     printf("%s:\t %-20s\t%s  %s %s\n", addr.c_str(), get_opcodes_str(insn).c_str(), insn.mnemonic,
            insn.op_str, comment.c_str());
@@ -219,6 +221,10 @@ void print_label(const Binary& b, const Analyzer::Address &a)
         break;
     case Analyzer::Address_type::Call:
         printf("\n\n; sub_%s ~ ", addr.c_str());
+        f();
+        break;
+    case Analyzer::Address_type::Handler:
+        printf("\n\n; handler_%s (int 0x%02x) ~ ", addr.c_str(), a.vector);
         f();
         break;
     case Analyzer::Address_type::Jump:

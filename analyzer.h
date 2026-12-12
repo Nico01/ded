@@ -32,7 +32,7 @@
 
 namespace Analyzer {
 
-enum class Address_type { Nccf, Start, Call, Jump, JmpX, Undef };
+enum class Address_type { Nccf, Start, Call, Jump, JmpX, Handler, Undef };
 
 // Addresses are kept twice: as an offset in the file, which is unique and is
 // the key of every map, and as the segment:offset the code runs at.
@@ -54,6 +54,7 @@ struct Address {
     uint16_t off;
     bool visited; // true if an instruction reached by the traversal starts here
     Address_type type;
+    int vector = -1; // interrupt vector, for a handler installed with AH=25h
     std::vector<XRef> xref;
 
 	Address(const uint64_t a, uint16_t sg, uint16_t of, bool b, Address_type t)
@@ -70,6 +71,13 @@ struct Insn {
     std::string note; // jump table it was resolved through
 };
 
+// A string in the data, found through a DOS call that takes DS:DX
+struct Str {
+    uint16_t seg;
+    uint16_t off;
+    size_t len; // including the terminator
+};
+
 struct Result {
     std::map<uint64_t, Address> labels; // branch and call targets
     std::map<uint64_t, Insn> code;      // every instruction reached, by file offset
@@ -78,6 +86,8 @@ struct Result {
     size_t tables = 0;                  // jump tables resolved
     size_t table_entries = 0;           // entries followed through them
     size_t far_ptrs = 0;                // far pointers found in the data
+    std::map<uint64_t, Str> strings;    // strings found through DOS calls, by file offset
+    size_t handlers = 0;                // interrupt handlers installed with AH=25h
     size_t overlaps = 0;                // paths running into the middle of a decoded instruction
     size_t invalid = 0;                 // paths running into bytes that are not a valid instruction
 };

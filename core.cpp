@@ -147,7 +147,7 @@ void rt_print(const Binary& b, Disasm::Disassembler& d, const Analyzer::Result& 
         size_t size = b.fsize - address;
 
         if (cs_disasm_iter(d.handle, &code, &size, &addr, insn))
-            print_insn_r(*insn, b.addr_str(in.seg, in.off), in.ah, in.exit);
+            print_insn_r(*insn, b.addr_str(in.seg, in.off), in.ah, in.exit, in.note);
 
         pos = address + in.size;
     }

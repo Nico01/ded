@@ -94,6 +94,7 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
         bytes += in.size;
 
     fprintf(stderr, "; Code: %zu instructions, %zu bytes\n", r.code.size(), bytes);
+    fprintf(stderr, "; Jump tables: %zu, %zu entries followed\n", r.tables, r.table_entries);
     fprintf(stderr, "; Not followed: %zu indirect or out of file branches - %zu paths into the middle of an instruction"
                     " - %zu paths into invalid opcodes\n\n", r.unresolved, r.overlaps, r.invalid);
 }

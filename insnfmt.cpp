@@ -169,7 +169,7 @@ void print_insn(const cs_insn& insn, const std::string& addr)
     printf("%s:\t %-20s\t%s  %s\n", addr.c_str(), opcodes.c_str(), insn.mnemonic, insn.op_str);
 }
 
-void print_insn_r(const cs_insn& insn, const std::string& addr, const uint8_t r_ah, bool exit)
+void print_insn_r(const cs_insn& insn, const std::string& addr, const uint8_t r_ah, bool exit, const std::string& note)
 {
     std::string comment;
 
@@ -190,6 +190,9 @@ void print_insn_r(const cs_insn& insn, const std::string& addr, const uint8_t r_
             break;
         }
     }
+
+    if (comment.empty())
+        comment = note;
 
     printf("%s:\t %-20s\t%s  %s %s\n", addr.c_str(), get_opcodes_str(insn).c_str(), insn.mnemonic,
            insn.op_str, comment.c_str());

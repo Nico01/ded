@@ -67,6 +67,7 @@ struct Insn {
     uint16_t size;
     uint8_t ah;   // value of AH at an `int`, 0xff if unknown
     bool exit;    // the instruction terminates the program
+    std::string note; // jump table it was resolved through
 };
 
 struct Result {
@@ -74,6 +75,8 @@ struct Result {
     std::map<uint64_t, Insn> code;      // every instruction reached, by file offset
     std::set<uint16_t> segs;            // code segments found
     size_t unresolved = 0;              // branches whose target is unknown or outside the file
+    size_t tables = 0;                  // jump tables resolved
+    size_t table_entries = 0;           // entries followed through them
     size_t overlaps = 0;                // paths running into the middle of a decoded instruction
     size_t invalid = 0;                 // paths running into bytes that are not a valid instruction
 };

@@ -38,70 +38,81 @@ Flow get_flow(csh handle, const cs_insn *insn)
     return f;
 }
 
+struct Loc {
+    uint16_t seg;
+    uint16_t off;
+};
+
 // Target of a direct branch or call. Return false if it is not known
-// (indirect branch) or if it is outside the listing.
-bool get_target(const Binary& b, const Analyzer::Result& r, const cs_insn& insn, uint64_t& target)
+// (indirect branch) or if it is outside the file.
+bool get_target(const Binary& b, const cs_insn& insn, uint16_t seg, Loc& target, uint64_t& file)
 {
     const cs_x86& x = insn.detail->x86;
-    uint64_t addr;
+    Loc t;
 
-    if (insn.id == X86_INS_LCALL || insn.id == X86_INS_LJMP) { // TODO Experimental
+    if (insn.id == X86_INS_LCALL || insn.id == X86_INS_LJMP) {
+        // A .COM has no relocations: an absolute segment means nothing there
+        if (b.type != Bin_type::Exe)
+            return false;
+
         if (x.op_count != 2 || x.operands[0].type != X86_OP_IMM || x.operands[1].type != X86_OP_IMM)
             return false;
 
-        uint64_t seg = x.operands[0].imm & 0xffff;
-        uint64_t off = x.operands[1].imm & 0xffff;
-
-        if (b.type == Bin_type::Exe)
-            seg += b.get_paragraphs();
-
-        addr = (seg << 4) + off;
+        t.seg = x.operands[0].imm;
+        t.off = x.operands[1].imm;
     } else if (x.op_count == 1 && x.operands[0].type == X86_OP_IMM) {
-        addr = x.operands[0].imm;
+        // Near: the target stays in the segment and wraps around at 64K
+        t.seg = seg;
+        t.off = x.operands[0].imm;
     } else {
         return false;
     }
 
-    if (addr < r.start || addr >= b.fsize)
+    if (!b.to_file(t.seg, t.off, file))
         return false;
 
-    target = addr;
+    target = t;
     return true;
 }
 
-void add_label(Analyzer::Result& r, csh handle, const cs_insn& insn, uint64_t target, Analyzer::Address_type type)
+void add_label(Analyzer::Result& r, csh handle, const cs_insn& insn, uint64_t from, uint16_t seg, Loc target,
+               uint64_t file, Analyzer::Address_type type)
 {
-    auto [it, ok] = r.labels.try_emplace(target, Analyzer::Address(target, false, type));
+    auto [it, ok] = r.labels.try_emplace(file, Analyzer::Address(file, target.seg, target.off, false, type));
 
-    it->second.xref.push_back(Analyzer::XRef(insn.address, insn.id, cs_insn_name(handle, insn.id)));
+    it->second.xref.push_back(Analyzer::XRef(from, seg, insn.address, insn.id, cs_insn_name(handle, insn.id)));
 
     // An address reached by a call is a function, whatever else jumps to it
     if (!ok && type == Analyzer::Address_type::Call && it->second.type != Analyzer::Address_type::Start)
         it->second.type = Analyzer::Address_type::Call;
 }
 
-// Decode the single instruction at addr
-bool decode(const Binary& b, csh handle, uint64_t addr, cs_insn *insn)
+// Decode the single instruction at file offset `file`, running at offset `off`
+// of its segment. An instruction cannot run past the end of the segment.
+bool decode(const Binary& b, csh handle, uint64_t file, uint16_t off, cs_insn *insn)
 {
-    const uint8_t *code = &b.data[addr];
-    size_t size = b.fsize - addr;
+    const uint8_t *code = &b.data[file];
+    size_t size = std::min<size_t>(b.fsize - file, 0x10000 - off);
+    uint64_t addr = off;
 
     return cs_disasm_iter(handle, &code, &size, &addr, insn) && insn->id != 0; // id 0: SKIPDATA
 }
 
 // Follow the control flow from every address in the work list. Each
 // instruction is decoded once: a path stops when it reaches one already seen.
-void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>& owned, std::deque<uint64_t>& work)
+void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>& owned, std::deque<Loc>& work)
 {
     cs_insn *insn = cs_malloc(handle);
 
     while (!work.empty()) {
-        uint64_t addr = work.front();
+        Loc loc = work.front();
         work.pop_front();
 
         Registers reg {}; // nothing is known about AH at the start of a path
 
-        while (addr < b.fsize) {
+        uint64_t addr;
+
+        while (b.to_file(loc.seg, loc.off, addr)) {
             if (r.code.count(addr))
                 break;
 
@@ -110,7 +121,7 @@ void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>
                 break;
             }
 
-            if (!decode(b, handle, addr, insn)) {
+            if (!decode(b, handle, addr, loc.off, insn)) {
                 ++r.invalid;
                 break;
             }
@@ -136,7 +147,8 @@ void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>
             bool exit = Analyzer::is_exit(*insn, ah);
             Flow f = get_flow(handle, insn);
 
-            r.code.emplace(addr, Analyzer::Insn { insn->size, static_cast<uint8_t>(is_int ? ah : 0xff), exit });
+            r.code.emplace(addr, Analyzer::Insn { loc.seg, loc.off, insn->size, static_cast<uint8_t>(is_int ? ah : 0xff), exit });
+            r.segs.insert(loc.seg);
 
             for (uint64_t i = addr; i < addr + insn->size; ++i)
                 owned[i] = true;
@@ -146,14 +158,15 @@ void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>
                 reg.invalidate();
 
             if (f.call || f.branch) {
-                uint64_t target;
+                Loc target;
+                uint64_t file;
 
-                if (get_target(b, r, *insn, target)) {
+                if (get_target(b, *insn, loc.seg, target, file)) {
                     Analyzer::Address_type type = f.call ? Analyzer::Address_type::Call
                                                 : f.uncond ? Analyzer::Address_type::Jump
                                                 : Analyzer::Address_type::JmpX;
 
-                    add_label(r, handle, *insn, target, type);
+                    add_label(r, handle, *insn, addr, loc.seg, target, file, type);
                     work.push_back(target);
                 } else {
                     ++r.unresolved;
@@ -163,7 +176,11 @@ void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>
             if (f.uncond || f.ret || exit)
                 break;
 
-            addr += insn->size;
+            // Execution does not continue past the end of the segment
+            if (loc.off + insn->size > 0xffff)
+                break;
+
+            loc.off += insn->size;
         }
     }
 
@@ -173,7 +190,7 @@ void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>
 // Recompute the value of AH at every `int` now that all the labels are known.
 // A label found after its instruction was decoded makes AH unknown there: if
 // that turns an exit into an ordinary call, the code after it must be explored.
-bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<uint64_t>& work)
+bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work)
 {
     cs_insn *insn = cs_malloc(handle);
 
@@ -186,7 +203,7 @@ bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<uint6
         if (!falls || addr != expected || r.labels.count(addr))
             reg.invalidate();
 
-        if (!decode(b, handle, addr, insn))
+        if (!decode(b, handle, addr, in.off, insn))
             continue;
 
         reg.set_reg(*insn);
@@ -198,7 +215,9 @@ bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<uint6
             bool exit = Analyzer::is_exit(*insn, ah);
 
             if (in.exit && !exit) {
-                work.push_back(addr + in.size);
+                if (in.off + in.size <= 0xffff)
+                    work.push_back(Loc { in.seg, static_cast<uint16_t>(in.off + in.size) });
+
                 changed = true;
             }
 
@@ -240,17 +259,11 @@ Analyzer::Result Analyzer::analyze(const Binary& b, Disasm::Disassembler& d)
 {
     Analyzer::Result r;
 
-    // The listing starts at the first byte of the load image
-    if (b.type == Bin_type::Exe)
-        r.start = static_cast<uint64_t>(b.get_paragraphs()) * 16;
-
-    if (r.start > b.entry)
-        r.start = b.entry;
-
-    r.labels.emplace(b.entry, Analyzer::Address(b.entry, false, Analyzer::Address_type::Start));
+    r.labels.emplace(b.entry, Analyzer::Address(b.entry, b.entry_seg, b.entry_off, false, Analyzer::Address_type::Start));
+    r.segs.insert(b.entry_seg);
 
     std::vector<bool> owned(b.fsize, false); // bytes that belong to a decoded instruction
-    std::deque<uint64_t> work { b.entry };
+    std::deque<Loc> work { Loc { b.entry_seg, b.entry_off } };
 
     do {
         explore(b, d.handle, r, owned, work);

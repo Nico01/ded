@@ -63,29 +63,85 @@ Binary::Binary(const Options &o)
 
 void Binary::set_entry(const Options &o)
 {
+    image = 0;
+    org = 0x100; // a .COM is loaded after the PSP
+
+    if (o.mz) {
+        image = static_cast<uint64_t>(Header.header_paragraphs) * 16;
+        org = 0;
+
+        if (image >= fsize) {
+            fprintf(stderr, "%s: the MZ header covers the whole file\n", o.filename.c_str());
+            exit(EXIT_FAILURE);
+        }
+    }
+
     if (o.entry) {
+        // -e is an offset in the file
         if (o.ep >= fsize) {
             fprintf(stderr, "Entry point must be less than binary size\n");
             exit(EXIT_FAILURE);
-        } else {
-            entry = o.ep;
+        }
+
+        if (o.ep < image) {
+            fprintf(stderr, "Entry point is inside the MZ header\n");
+            exit(EXIT_FAILURE);
+        }
+
+        entry = o.ep;
+
+        uint32_t linear = to_linear(entry);
+        uint32_t base = o.mz ? Header.cs * 16u : 0;
+
+        // Keep the segment of the program if the address can be reached from it
+        if (linear < base || linear - base > 0xffff)
+            base = linear & ~0xffffu;
+
+        entry_seg = base >> 4;
+        entry_off = linear - base;
+    } else if (o.mz) {
+        entry_seg = Header.cs;
+        entry_off = Header.ip;
+
+        if (!to_file(entry_seg, entry_off, entry)) {
+            fprintf(stderr, "Warning: entry point %04x:%04x is outside the file, using 0000:0000\n", entry_seg, entry_off);
+            entry_seg = 0;
+            entry_off = 0;
+            entry = image;
         }
     } else {
-        if (o.mz) {
-            entry = ((Header.header_paragraphs + Header.cs) << 4) + Header.ip;
-                if (entry >= fsize)
-                    entry = 0x1c;
-        } else {
-            entry = 0;
-        }
+        entry_seg = 0;
+        entry_off = 0x100;
+        entry = 0;
     }
+}
 
-    if (entry >= fsize) {
-        fprintf(stderr, "Entry point is outside the file\n");
-        exit(EXIT_FAILURE);
-    }
+bool Binary::to_file(uint16_t seg, uint16_t off, uint64_t& file) const
+{
+    uint32_t linear = (seg * 16u + off) & 0xfffff;
 
+    if (linear < org)
+        return false;
 
+    uint64_t f = linear - org + image;
+
+    if (f >= fsize)
+        return false;
+
+    file = f;
+    return true;
+}
+
+std::string Binary::addr_str(uint16_t seg, uint16_t off) const
+{
+    char buf[16];
+
+    if (type == Bin_type::Com && seg == 0)
+        snprintf(buf, sizeof(buf), "0x%06x", off);
+    else
+        snprintf(buf, sizeof(buf), "%04x:%04x", seg, off);
+
+    return buf;
 }
 
 void Binary::set_exe_size(const Options &o)

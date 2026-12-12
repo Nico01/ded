@@ -2,6 +2,9 @@
 #include "utils.h"
 #include "insnfmt.h"
 
+#include <algorithm>
+#include <set>
+
 
 static bool is_ah_or_ax(unsigned int r)
 {
@@ -94,35 +97,63 @@ void Registers::set_reg(const cs_insn& insn)
 }
 
 
+// Print bytes [from, to) of the file as data. Data has no segment of its own:
+// it is shown relative to the nearest code segment that can address it.
+static void dump_data(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, uint64_t to)
+{
+    while (from < to) {
+        uint32_t linear = b.to_linear(from);
+        uint32_t base = linear & ~0xffffu;
+        uint32_t best = 0x10000;
+
+        // Segments wrap around at 1 MiB, like the addresses built from them
+        for (uint16_t seg : segs) {
+            uint32_t dist = (linear - seg * 16u) & 0xfffff;
+
+            if (linear <= 0xfffff && dist < best) {
+                best = dist;
+                base = seg * 16u;
+            }
+        }
+
+        uint32_t off = (linear - base) & 0xfffff;
+        size_t size = std::min<uint64_t>(to - from, 0x10000 - off);
+
+        hexdump(b, &b.data[from], base >> 4, off, size);
+
+        from += size;
+    }
+}
+
 // Print the result of the analysis: the instructions reached by the traversal
 // as code, everything in between as data.
 void rt_print(const Binary& b, Disasm::Disassembler& d, const Analyzer::Result& r)
 {
     cs_insn *insn = cs_malloc(d.handle);
 
-    uint64_t pos = r.start; // first byte not printed yet
+    uint64_t pos = b.image; // first byte not printed yet
 
     for (auto& [address, in] : r.code) {
         if (address > pos)
-            hexdump(&b.data[pos], pos, address - pos);
+            dump_data(b, r.segs, pos, address);
 
         auto label = r.labels.find(address);
 
         if (label != r.labels.end())
-            print_label(label->second);
+            print_label(b, label->second);
 
-        uint64_t addr = address;
-        const uint8_t *code = &b.data[addr];
-        size_t size = b.fsize - addr;
+        uint64_t addr = in.off;
+        const uint8_t *code = &b.data[address];
+        size_t size = b.fsize - address;
 
         if (cs_disasm_iter(d.handle, &code, &size, &addr, insn))
-            print_insn_r(*insn, in.ah, in.exit);
+            print_insn_r(*insn, b.addr_str(in.seg, in.off), in.ah, in.exit);
 
         pos = address + in.size;
     }
 
     if (b.fsize > pos)
-        hexdump(&b.data[pos], pos, b.fsize - pos);
+        dump_data(b, r.segs, pos, b.fsize);
 
     cs_free(insn, 1);
 }
@@ -131,15 +162,30 @@ void ls_disasm(const Binary& b, Disasm::Disassembler& d)
 {
     printf(".start:\n");
 
-
-    uint64_t addr = b.entry;
-    const uint8_t *code = &b.data.at(addr); // throws if addr is outside the file
-    size_t size = b.fsize - addr;           // bytes left from addr, not the image size
+    uint64_t file = b.entry;
+    uint32_t seg = b.entry_seg;
+    uint32_t off = b.entry_off;
 
     cs_insn *insn = cs_malloc(d.handle);
 
-    while (cs_disasm_iter(d.handle, &code, &size, &addr, insn)) {
-        print_insn(*insn);
+    while (file < b.fsize) {
+        // Past the end of the segment: go on in the next 64K
+        if (off > 0xffff) {
+            seg = (seg + 0x1000) & 0xffff;
+            off -= 0x10000;
+        }
+
+        uint64_t addr = off;
+        const uint8_t *code = &b.data[file];
+        size_t size = std::min<size_t>(b.fsize - file, 0x10000 - off); // bytes left in the file and in the segment
+
+        if (!cs_disasm_iter(d.handle, &code, &size, &addr, insn))
+            break;
+
+        print_insn(*insn, b.addr_str(seg, off));
+
+        file += insn->size;
+        off += insn->size;
     }
 
     cs_free(insn, 1);

@@ -22,6 +22,7 @@
 #define DED_ANALYZER_H
 
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -33,27 +34,36 @@ namespace Analyzer {
 
 enum class Address_type { Nccf, Start, Call, Jump, JmpX, Undef };
 
+// Addresses are kept twice: as an offset in the file, which is unique and is
+// the key of every map, and as the segment:offset the code runs at.
+
 struct XRef {
     uint64_t address;
+    uint16_t seg;
+    uint16_t off;
     uint32_t insn_id;
     std::string istr;
 
-    XRef(uint64_t addr, uint32_t id, std::string s)
-		: address(addr), insn_id(id), istr(s){}
+    XRef(uint64_t addr, uint16_t sg, uint16_t of, uint32_t id, std::string s)
+		: address(addr), seg(sg), off(of), insn_id(id), istr(s){}
 };
 
 struct Address {
     uint64_t value;
+    uint16_t seg;
+    uint16_t off;
     bool visited; // true if an instruction reached by the traversal starts here
     Address_type type;
     std::vector<XRef> xref;
 
-	Address(const uint64_t a, bool b, Address_type t)
-		: value(a), visited(b), type(t){}
+	Address(const uint64_t a, uint16_t sg, uint16_t of, bool b, Address_type t)
+		: value(a), seg(sg), off(of), visited(b), type(t){}
 };
 
 // One instruction reached by the traversal
 struct Insn {
+    uint16_t seg;
+    uint16_t off;
     uint16_t size;
     uint8_t ah;   // value of AH at an `int`, 0xff if unknown
     bool exit;    // the instruction terminates the program
@@ -61,8 +71,8 @@ struct Insn {
 
 struct Result {
     std::map<uint64_t, Address> labels; // branch and call targets
-    std::map<uint64_t, Insn> code;      // every instruction reached, by address
-    uint64_t start = 0;                 // first byte of the listing
+    std::map<uint64_t, Insn> code;      // every instruction reached, by file offset
+    std::set<uint16_t> segs;            // code segments found
     size_t unresolved = 0;              // branches whose target is unknown or outside the file
     size_t overlaps = 0;                // paths running into the middle of a decoded instruction
     size_t invalid = 0;                 // paths running into bytes that are not a valid instruction

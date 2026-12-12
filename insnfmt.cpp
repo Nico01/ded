@@ -162,14 +162,14 @@ static std::string get_opcodes_str(const cs_insn& insn)
     return ss.str();
 }
 
-void print_insn(const cs_insn insn)
+void print_insn(const cs_insn& insn, const std::string& addr)
 {
     std::string opcodes = get_opcodes_str(insn);
 
-    printf("0x%06" PRIx64 ":\t %-20s\t%s  %s\n", insn.address, opcodes.c_str(), insn.mnemonic, insn.op_str);
+    printf("%s:\t %-20s\t%s  %s\n", addr.c_str(), opcodes.c_str(), insn.mnemonic, insn.op_str);
 }
 
-void print_insn_r(const cs_insn& insn, const uint8_t r_ah, bool exit)
+void print_insn_r(const cs_insn& insn, const std::string& addr, const uint8_t r_ah, bool exit)
 {
     std::string comment;
 
@@ -191,34 +191,36 @@ void print_insn_r(const cs_insn& insn, const uint8_t r_ah, bool exit)
         }
     }
 
-    printf("0x%06" PRIx64 ":\t %-20s\t%s  %s %s\n", insn.address, get_opcodes_str(insn).c_str(), insn.mnemonic,
+    printf("%s:\t %-20s\t%s  %s %s\n", addr.c_str(), get_opcodes_str(insn).c_str(), insn.mnemonic,
            insn.op_str, comment.c_str());
 
     if (exit)
         printf("========\n");
 }
 
-void print_label(const Analyzer::Address &a)
+void print_label(const Binary& b, const Analyzer::Address &a)
 {
-    auto f = [&z = a]()
+    auto f = [&]()
     {
         printf("xref: [ ");
-        for (auto& x: z.xref)
-            printf("'0x%lx, %s' ", x.address, x.istr.c_str());
+        for (auto& x: a.xref)
+            printf("'%s, %s' ", b.addr_str(x.seg, x.off).c_str(), x.istr.c_str());
         printf("]\n");
     };
+
+    std::string addr = b.addr_str(a.seg, a.off);
 
     switch (a.type) {
     case Analyzer::Address_type::Start:
         printf("; .start:\n");
         break;
     case Analyzer::Address_type::Call:
-        printf("\n\n; sub_0x%06lx ~ ", a.value);
+        printf("\n\n; sub_%s ~ ", addr.c_str());
         f();
         break;
     case Analyzer::Address_type::Jump:
     case Analyzer::Address_type::JmpX:
-        printf("\n; loc_0x%06lx ~ ", a.value);
+        printf("\n; loc_%s ~ ", addr.c_str());
         f();
         break;
     default:

@@ -8,8 +8,8 @@
 #include "analyzer.h"
 #include "binary.h"
 
-void hexdump(const uint8_t *data, uint64_t address, size_t size);
+void hexdump(const Binary& b, const uint8_t *data, uint16_t seg, uint32_t off, size_t size);
 
-void print_stats(const Analyzer::Result& r);
+void print_stats(const Binary& b, const Analyzer::Result& r);
 
 #endif // DED_UTILS_H

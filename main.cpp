@@ -33,7 +33,7 @@ static void disasm(const Options& o, const Binary& b)
         rt_print(b, d, r);
 
         if (o.verbose)
-            print_stats(r);
+            print_stats(b, r);
 
     } else
         ls_disasm(b, d);

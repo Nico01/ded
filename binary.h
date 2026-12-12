@@ -23,9 +23,19 @@ public:
     std::vector<uint8_t> data;
     size_t fsize;
     size_t size;
-    uint64_t entry;
+    uint64_t entry;       // file offset of the entry point
+    uint16_t entry_seg;   // entry point as segment:offset
+    uint16_t entry_off;
+    uint64_t image;       // file offset of the first byte of the load image
+    uint32_t org;         // address that byte is loaded at (0x100 for a .COM)
 
     Binary(const Options &o);
+
+    // Addresses are segment:offset, relative to the segment the program is
+    // loaded at. Linear addresses are seg * 16 + off, wrapped at 1 MiB.
+    bool to_file(uint16_t seg, uint16_t off, uint64_t& file) const;
+    uint32_t to_linear(uint64_t file) const { return file - image + org; }
+    std::string addr_str(uint16_t seg, uint16_t off) const;
 
     int get_paragraphs() const {
         return Header.header_paragraphs;

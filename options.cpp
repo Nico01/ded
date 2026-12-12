@@ -49,7 +49,7 @@ void usage(std::string s)
             "\n\t-h    if -m display the DOS MZ header\n"
             "\n\t-r    disassemble file using recursive traversal algorithm (experimental)\n"
             "\n\t-v    verbose mode: if -r display the list of addresses found\n"
-            "\n\t-e    specifies an entry point\n\n"
+            "\n\t-e    specifies an entry point (offset in the file, hex)\n\n"
             "\n\t-s    specifies instructions syntax (att, intel, masm) - default is 'intel'\n\n"
             "\n\t-f    input file\n\n"
             "\n\tNote:"

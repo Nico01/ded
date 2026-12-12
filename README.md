@@ -21,4 +21,4 @@ Note:
 
 #### Dependencies
 * [Capstone Engine](http://www.capstone-engine.org) >= 4.0
-* [fmtlib](https://github.com/fmtlib/fmt)
+* A C++26 compiler (GCC 14+ or Clang 17+)

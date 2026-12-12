@@ -1,13 +1,12 @@
-#ifndef DED_OPTIONS_H
-#define DED_OPTIONS_H
+#pragma once
 
-#include <string>
 #include <cstdint>
-
+#include <string>
+#include <string_view>
 
 struct Options {
-    std::string filename {};
-    std::string syntaxt {};
+    std::string filename;
+    std::string syntax_name;
     bool mz = false;
     bool recursive = false;
     bool hdr = false;
@@ -19,9 +18,4 @@ struct Options {
     Options(int argc, char *argv[]);
 };
 
-
-void usage(std::string s);
-
-
-
-#endif // DED_OPTIONS_H
+[[noreturn]] void usage(std::string_view program);

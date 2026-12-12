@@ -1,111 +1,105 @@
-#include <fstream>
-#include <cstdio>
 #include <cstring>
+#include <format>
+#include <fstream>
+#include <stdexcept>
+#include <type_traits>
 
 #include "binary.h"
+#include "utils.h"
 
-Binary::Binary(const Options &o)
+namespace {
+
+std::vector<uint8_t> read_file(const std::string& filename)
 {
-    std::ifstream f(o.filename, std::ifstream::binary);
+    std::ifstream f{filename, std::ifstream::binary};
 
-    if (!f.is_open()) {
-        fprintf(stderr, "Error %s: No such file or directory\n", o.filename.c_str());
-        exit(EXIT_FAILURE);
-    }
+    if (!f.is_open())
+        throw std::runtime_error{std::format("Error {}: No such file or directory", filename)};
 
-    f.seekg (0, f.end);
-    fsize = f.tellg();
-    f.seekg (0, f.beg);
+    f.seekg(0, f.end);
+    const std::streamoff length = f.tellg();
+    f.seekg(0, f.beg);
 
-    if (fsize == 0) {
-        fprintf(stderr, "Error %s: empty file\n", o.filename.c_str());
-        f.close();
-        exit(EXIT_FAILURE);
-    }
+    if (length == 0)
+        throw std::runtime_error{std::format("Error {}: empty file", filename)};
 
-    data.resize(fsize);
+    std::vector<uint8_t> data(static_cast<size_t>(length));
+    f.read(reinterpret_cast<char *>(data.data()), length);
 
-    f.read(reinterpret_cast<char*>(data.data()), fsize);
+    if (!f)
+        throw std::runtime_error{std::format("Error {}: cannot read file", filename)};
 
-    if (!f) {
-        fprintf(stderr, "Error %s: cannot read file\n", o.filename.c_str());
-        exit(EXIT_FAILURE);
-    }
+    return data;
+}
 
+} // namespace
+
+Binary::Binary(const Options& o)
+    : type{o.mz ? Bin_type::Exe : Bin_type::Com}
+    , data{read_file(o.filename)}
+{
     if (o.mz) {
-        if (fsize < sizeof(Header)) {
-            fprintf(stderr, "%s: File too small for a DOS MZ header\n", o.filename.c_str());
-            exit(EXIT_FAILURE);
-        }
+        if (fsize() < sizeof(MzHeader))
+            throw std::runtime_error{std::format("{}: File too small for a DOS MZ header", o.filename)};
 
-        memcpy(&Header, data.data(), sizeof(Header));
+        static_assert(std::is_trivially_copyable_v<MzHeader>);
+        std::memcpy(&header, data.data(), sizeof(header));
 
-        if (Header.signature != MZ_Signature) {
-            fprintf(stderr, "%s: File format not recognized\n", o.filename.c_str());
-            f.close();
-            exit(EXIT_FAILURE);
-        }
-
+        if (header.signature != MZ_Signature)
+            throw std::runtime_error{std::format("{}: File format not recognized", o.filename)};
     }
-
-    type = (o.mz ? Bin_type::Exe : Bin_type::Com);
 
     set_entry(o); // sets image and org, which relocate() needs
     set_exe_size(o);
 
-    if (o.mz && Header.num_relocs)
-        relocate(f);
+    if (o.mz && header.num_relocs)
+        relocate();
 
     if (o.mz && o.hdr)
         disp_header();
-
-    f.close();
 }
 
-void Binary::set_entry(const Options &o)
+void Binary::set_entry(const Options& o)
 {
     image = 0;
     org = 0x100; // a .COM is loaded after the PSP
 
     if (o.mz) {
-        image = static_cast<uint64_t>(Header.header_paragraphs) * 16;
+        image = static_cast<uint64_t>(header.header_paragraphs) * 16;
         org = 0;
 
-        if (image >= fsize) {
-            fprintf(stderr, "%s: the MZ header covers the whole file\n", o.filename.c_str());
-            exit(EXIT_FAILURE);
-        }
+        if (image >= fsize())
+            throw std::runtime_error{std::format("{}: the MZ header covers the whole file", o.filename)};
     }
 
     if (o.entry) {
         // -e is an offset in the file
-        if (o.ep >= fsize) {
-            fprintf(stderr, "Entry point must be less than binary size\n");
-            exit(EXIT_FAILURE);
-        }
+        if (o.ep >= fsize())
+            throw std::runtime_error{"Entry point must be less than binary size"};
 
-        if (o.ep < image) {
-            fprintf(stderr, "Entry point is inside the MZ header\n");
-            exit(EXIT_FAILURE);
-        }
+        if (o.ep < image)
+            throw std::runtime_error{"Entry point is inside the MZ header"};
 
         entry = o.ep;
 
-        uint32_t linear = to_linear(entry);
-        uint32_t base = o.mz ? Header.cs * 16u : 0;
+        const uint32_t linear = to_linear(entry);
+        uint32_t base = o.mz ? header.cs * 16u : 0;
 
         // Keep the segment of the program if the address can be reached from it
         if (linear < base || linear - base > 0xffff)
             base = linear & ~0xffffu;
 
-        entry_seg = base >> 4;
-        entry_off = linear - base;
+        entry_seg = static_cast<uint16_t>(base >> 4);
+        entry_off = static_cast<uint16_t>(linear - base);
     } else if (o.mz) {
-        entry_seg = Header.cs;
-        entry_off = Header.ip;
+        entry_seg = header.cs;
+        entry_off = header.ip;
 
-        if (!to_file(entry_seg, entry_off, entry)) {
-            fprintf(stderr, "Warning: entry point %04x:%04x is outside the file, using 0000:0000\n", entry_seg, entry_off);
+        if (const auto file = to_file(entry_seg, entry_off)) {
+            entry = *file;
+        } else {
+            err("Warning: entry point {:04x}:{:04x} is outside the file, using 0000:0000\n",
+                entry_seg, entry_off);
             entry_seg = 0;
             entry_off = 0;
             entry = image;
@@ -117,102 +111,103 @@ void Binary::set_entry(const Options &o)
     }
 }
 
-bool Binary::to_file(uint16_t seg, uint16_t off, uint64_t& file) const
+std::optional<uint64_t> Binary::to_file(uint16_t seg, uint16_t off) const
 {
-    uint32_t linear = (seg * 16u + off) & 0xfffff;
+    const uint32_t linear = (seg * 16u + off) & 0xfffff;
 
     if (linear < org)
-        return false;
+        return std::nullopt;
 
-    uint64_t f = linear - org + image;
+    const uint64_t file = linear - org + image;
 
-    if (f >= fsize)
-        return false;
+    if (file >= fsize())
+        return std::nullopt;
 
-    file = f;
-    return true;
+    return file;
 }
 
 std::string Binary::addr_str(uint16_t seg, uint16_t off) const
 {
-    char buf[16];
-
     if (type == Bin_type::Com && seg == 0)
-        snprintf(buf, sizeof(buf), "0x%06x", off);
-    else
-        snprintf(buf, sizeof(buf), "%04x:%04x", seg, off);
+        return std::format("{:#08x}", off); // 0x000100, as before
 
-    return buf;
+    return std::format("{:04x}:{:04x}", seg, off);
 }
 
-void Binary::set_exe_size(const Options &o)
+void Binary::set_exe_size(const Options& o)
 {
-    if (o.mz) {
-        // Computed step by step: a malformed header must not wrap around
-        size_t image = Header.blocks_in_file * 512;
-        size_t hdr_size = Header.header_paragraphs * 16;
-
-        if (Header.bytes_in_last_block && Header.bytes_in_last_block < 512 && image >= 512)
-            image -= (512 - Header.bytes_in_last_block);
-
-        size = (image > hdr_size) ? image - hdr_size : 0;
-
-        if (size > fsize)
-            size = fsize;
-    } else {
-        size = fsize;
-    }
-}
-
-void Binary::relocate(std::ifstream&)
-{
-    size_t count = Header.num_relocs;
-    size_t rsize = count * sizeof(Relocation);
-
-    // The table must lie inside the file, which is already loaded in `data`
-    if (Header.reloc_table_offset > fsize || rsize > fsize - Header.reloc_table_offset) {
-        fprintf(stderr, "Warning: relocation table is outside the file, ignored\n");
+    if (!o.mz) {
+        size = fsize();
         return;
     }
 
-    Reloc.resize(count);
-    memcpy(Reloc.data(), &data[Header.reloc_table_offset], rsize);
+    // Computed step by step: a malformed header must not wrap around
+    size_t image_size = header.blocks_in_file * 512;
+    const size_t hdr_size = header.header_paragraphs * 16;
 
-    for (auto& x : Reloc) {
-        uint64_t file = image + (x.segment << 4) + x.offset;
+    if (header.bytes_in_last_block && header.bytes_in_last_block < 512 && image_size >= 512)
+        image_size -= (512 - header.bytes_in_last_block);
 
-        if (file + 2 <= fsize)
+    size = (image_size > hdr_size) ? image_size - hdr_size : 0;
+
+    if (size > fsize())
+        size = fsize();
+}
+
+void Binary::relocate()
+{
+    const size_t count = header.num_relocs;
+    const size_t rsize = count * sizeof(Relocation);
+
+    // The table must lie inside the file, which is already loaded in `data`
+    if (header.reloc_table_offset > fsize() || rsize > fsize() - header.reloc_table_offset) {
+        err("Warning: relocation table is outside the file, ignored\n");
+        return;
+    }
+
+    relocations.resize(count);
+    std::memcpy(relocations.data(), &data[header.reloc_table_offset], rsize);
+
+    for (const auto& x : relocations) {
+        const uint64_t file = image + (x.segment << 4) + x.offset;
+
+        if (file + 2 <= fsize())
             reloc.insert(file);
     }
 }
 
 void Binary::disp_header() const
 {
-    fprintf(stderr, "DOS Header:\n");
-    fprintf(stderr, "Magic number                    0x%x\n", Header.signature);
-    fprintf(stderr, "Bytes in last pages             0x%x\n", Header.bytes_in_last_block);
-    fprintf(stderr, "Pages in file                   0x%x\n", Header.blocks_in_file);
-    fprintf(stderr, "Relocations                     0x%x\n", Header.num_relocs);
-    fprintf(stderr, "Size of header                  0x%x\n", Header.header_paragraphs);
-    fprintf(stderr, "Minimum extra paragraphs        0x%x\n", Header.min_extra_paragraphs);
-    fprintf(stderr, "Maximum extra paragraphs        0x%x\n", Header.max_extra_paragraphs);
-    fprintf(stderr, "Initial ss:sp                   0x%x:0x%x\n", Header.ss, Header.sp);
-    fprintf(stderr, "Checksum                        0x%x\n", Header.checksum);
-    fprintf(stderr, "Initial cs:ip                   0x%x:0x%x\n", Header.cs, Header.ip);
-    fprintf(stderr, "Address of relocation table     0x%x\n", Header.reloc_table_offset);
-    fprintf(stderr, "Overlay number                  0x%x\n\n", Header.overlay_number);
+    err("DOS Header:\n"
+        "Magic number                    {:#x}\n"
+        "Bytes in last pages             {:#x}\n"
+        "Pages in file                   {:#x}\n"
+        "Relocations                     {:#x}\n"
+        "Size of header                  {:#x}\n"
+        "Minimum extra paragraphs        {:#x}\n"
+        "Maximum extra paragraphs        {:#x}\n"
+        "Initial ss:sp                   {:#x}:{:#x}\n"
+        "Checksum                        {:#x}\n"
+        "Initial cs:ip                   {:#x}:{:#x}\n"
+        "Address of relocation table     {:#x}\n"
+        "Overlay number                  {:#x}\n\n",
+        header.signature, header.bytes_in_last_block, header.blocks_in_file, header.num_relocs,
+        header.header_paragraphs, header.min_extra_paragraphs, header.max_extra_paragraphs,
+        header.ss, header.sp, header.checksum, header.cs, header.ip,
+        header.reloc_table_offset, header.overlay_number);
 
-    if (Header.num_relocs) {
-        fprintf(stderr, "Relocations table:\n");
-        fprintf(stderr, "\toffset:segment\n");
+    if (!header.num_relocs)
+        return;
 
-        for (auto& x : Reloc)
-            fprintf(stderr, "\t0x%04x:0x%04x\n", x.offset, x.segment);
+    err("Relocations table:\n\toffset:segment\n");
 
-        fprintf(stderr, "Relocated words (file offsets):\n");
-        for (auto& x : reloc)
-            fprintf(stderr, "\t0x%06lx\n", x);
+    for (const auto& x : relocations)
+        err("\t{:#06x}:{:#06x}\n", x.offset, x.segment);
 
-        fprintf(stderr, "_________________________________________\n\n");
-    }
+    err("Relocated words (file offsets):\n");
+
+    for (const uint64_t x : reloc)
+        err("\t{:#08x}\n", x);
+
+    err("_________________________________________\n\n");
 }

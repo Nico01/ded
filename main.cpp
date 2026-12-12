@@ -1,63 +1,80 @@
 // DOS Executable Disassembler
 
-#include "core.h"
-#include "binary.h"
-#include "options.h"
+#include <array>
+#include <cstdlib>
+#include <ranges>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
 #include "analyzer.h"
+#include "binary.h"
+#include "core.h"
 #include "disassembler.h"
+#include "options.h"
 #include "utils.h"
 
+namespace {
 
-static cs_opt_value str_to_opt(std::string s)
+cs_opt_value str_to_opt(std::string_view s)
 {
-    if (s == "intel")
-        return CS_OPT_SYNTAX_INTEL;
-    else if (s == "att")
-        return CS_OPT_SYNTAX_ATT;
-    else if (s == "masm")
-        return CS_OPT_SYNTAX_MASM;
-    else
-        return CS_OPT_SYNTAX_INTEL;
+    static constexpr std::array<std::pair<std::string_view, cs_opt_value>, 3> syntaxes{{
+        {"intel", CS_OPT_SYNTAX_INTEL},
+        {"att", CS_OPT_SYNTAX_ATT},
+        {"masm", CS_OPT_SYNTAX_MASM},
+    }};
+
+    for (const auto& [name, value] : syntaxes)
+        if (s == name)
+            return value;
+
+    return CS_OPT_SYNTAX_INTEL;
 }
 
-static void disasm(const Options& o, const Binary& b)
+void disasm(const Options& o, const Binary& b)
 {
-    Disasm::Disassembler d;
+    const Disasm::Disassembler d;
 
     if (o.syntax)
-        d.set_syntax(str_to_opt(o.syntaxt));
+        d.set_syntax(str_to_opt(o.syntax_name));
 
-    if (o.recursive) {
-        Analyzer::Result r = Analyzer::analyze(b, d);
-
-        rt_print(b, d, r);
-
-        if (o.verbose)
-            print_stats(b, r);
-
-    } else
+    if (!o.recursive) {
         ls_disasm(b, d);
+        return;
+    }
+
+    const Analyzer::Result r = Analyzer::analyze(b, d);
+
+    rt_print(b, d, r);
+
+    if (o.verbose)
+        print_stats(b, r);
 }
+
+} // namespace
 
 int main(int argc, char *argv[])
 {
     if (argc < 2)
-        usage(std::string {argv[0]});
+        usage(argv[0]);
 
-    Options opts(argc, argv);
+    const Options opts{argc, argv};
 
     if (opts.filename.empty()) {
-        fprintf(stderr, "Invalid file name\n");
-        usage(std::string {argv[0]});
+        err("Invalid file name\n");
+        usage(argv[0]);
     }
 
-    Binary bin(opts);
+    try {
+        const Binary bin{opts};
 
-    fprintf(stderr, ";File %s\t Size %zu (0x%zx) bytes\n\n", opts.filename.c_str(), bin.fsize, bin.fsize);
+        err(";File {}\t Size {} ({:#x}) bytes\n\n", opts.filename, bin.fsize(), bin.fsize());
 
-    //fprintf(stderr, ";DEBUG: exe size %zu (0x%zx) bytes\n\n", bin.size, bin.size);
+        disasm(opts, bin);
+    } catch (const std::runtime_error& e) {
+        err("{}\n", e.what());
+        return EXIT_FAILURE;
+    }
 
-    disasm(opts, bin);
-
-    return 0;
+    return EXIT_SUCCESS;
 }

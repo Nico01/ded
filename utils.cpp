@@ -1,107 +1,100 @@
+#include <cctype>
+#include <ranges>
+
 #include "utils.h"
 
 // Modified version of http://grapsus.net/blog/post/Hexadecimal-dump-in-C
-void hexdump(const Binary& b, const uint8_t *data, uint16_t seg, uint32_t off, size_t size)
+void hexdump(const Binary& b, std::span<const uint8_t> data, uint16_t seg, uint32_t off)
 {
-    printf("\n; Data:\n");
+    out("\n; Data:\n");
 
-    for (uint64_t i = 0; i < size + ((size % 16) ? (16 - size % 16) : 0); i++) {
-        /* print offset */
-        if (i % 16 == 0) {
-            printf(";%s: ", b.addr_str(seg, off + i).c_str());
-        }
+    const size_t size = data.size();
+    const size_t padded = size + (size % 16 ? 16 - size % 16 : 0);
 
-        /* print hex data */
-        if (i < size) {
-            printf("%02x ", 0xFF & data[i]);
-        }
-        else /* end of block, just aligning for ASCII dump */
-        {
-            printf("   ");
-        }
+    for (size_t i = 0; i < padded; ++i) {
+        if (i % 16 == 0)
+            out(";{}: ", b.addr_str(seg, off + i));
 
-        /* print ASCII dump */
-        if (i % 16 == (16 - 1)) {
-            printf("| ");
-            for (uint64_t j = i - (16 - 1); j <= i; j++) {
-                if (j >= size) /* end of block, not really printing */
-                {
-                    putchar(' ');
-                }
-                else if (isprint(data[j])) /* printable char */
-                {
-                    putchar(0xFF & data[j]);
-                }
-                else /* other char */
-                {
-                    putchar('.');
-                }
-            }
-            printf(" |\n");
+        if (i < size)
+            out("{:02x} ", data[i]);
+        else
+            out("   ");
+
+        if (i % 16 == 15) {
+            out("| ");
+
+            for (const uint8_t c : data.subspan(i - 15, std::min<size_t>(16, size - (i - 15))))
+                out("{}", std::isprint(c) ? static_cast<char>(c) : '.');
+
+            for (size_t j = size; j <= i; ++j)
+                out(" ");
+
+            out(" |\n");
         }
     }
 }
 
 void print_stats(const Binary& bin, const Analyzer::Result& r)
 {
-    const std::map<uint64_t, Analyzer::Address>& l = r.labels;
+    const auto& labels = r.labels;
 
-    fprintf(stderr, "\n\n; Statistics: Address list size %zu\n\n", l.size());
+    err("\n\n; Statistics: Address list size {}\n\n", labels.size());
 
-    int a = 0, b = 0, c = 0;
+    size_t functions = 0, branches = 0, conditional = 0;
 
-    auto f = [&bin](const Analyzer::Address& l)
-    {
-        fprintf(stderr, ";\t \t ~ xref: {\n;\t\t\t");
-        for (auto& x: l.xref)
-            fprintf(stderr, "'%s, %s' ", bin.addr_str(x.seg, x.off).c_str(), x.istr.c_str());
-        fprintf(stderr, "\n;\t\t}\n\n");
+    auto xref = [&bin](const Analyzer::Address& l) {
+        err(";\t \t ~ xref: {{\n;\t\t\t");
+
+        for (const auto& x : l.xref)
+            err("'{}, {}' ", bin.addr_str(x.seg, x.off), x.istr);
+
+        err("\n;\t\t}}\n\n");
     };
 
-    for (auto& [addr, val] : l) {
+    for (const auto& val : labels | std::views::values) {
+        using enum Analyzer::Address_type;
+        const std::string addr = bin.addr_str(val.seg, val.off);
+
         switch (val.type) {
-        case Analyzer::Address_type::Start:
-            fprintf(stderr, ";\t %s: Start function (entry point )\n",
-                bin.addr_str(val.seg, val.off).c_str());
+        case Start:
+            err(";\t {}: Start function (entry point )\n", addr);
             break;
-        case Analyzer::Address_type::Call:
-            fprintf(stderr, ";\t %s: function                  \t(visited: %s)\n",
-                bin.addr_str(val.seg, val.off).c_str(), val.visited ? "true" : "false");
-            f(val);
-            a += (val.visited ? 1 : 0);
+        case Call:
+            err(";\t {}: function                  \t(visited: {})\n", addr, val.visited);
+            xref(val);
+            functions += val.visited;
             break;
-        case Analyzer::Address_type::Handler:
-            fprintf(stderr, ";\t %s: int 0x%02x handler         \t(visited: %s)\n",
-                bin.addr_str(val.seg, val.off).c_str(), val.vector, val.visited ? "true" : "false");
-            f(val);
+        case Handler:
+            err(";\t {}: int {:#04x} handler         \t(visited: {})\n", addr, val.vector, val.visited);
+            xref(val);
             break;
-        case Analyzer::Address_type::Jump:
-            fprintf(stderr, ";\t %s: branch address            \t(visited: %s)\n",
-                bin.addr_str(val.seg, val.off).c_str(), val.visited ? "true" : "false");
-            f(val);
-            b += (val.visited ? 1 : 0);
+        case Jump:
+            err(";\t {}: branch address            \t(visited: {})\n", addr, val.visited);
+            xref(val);
+            branches += val.visited;
             break;
-        case Analyzer::Address_type::JmpX:
-            fprintf(stderr, ";\t %s: conditional branch address\t(visited: %s)\n",
-                bin.addr_str(val.seg, val.off).c_str(), val.visited ? "true" : "false");
-            f(val);
-            c += (val.visited ? 1 : 0);
+        case JmpX:
+            err(";\t {}: conditional branch address\t(visited: {})\n", addr, val.visited);
+            xref(val);
+            conditional += val.visited;
             break;
         default:
             break;
         }
     }
-    fprintf(stderr, "\n; Reached: %d function - %d branch address - %d conditional branch address\n", a + 1, b, c);
+
+    err("\n; Reached: {} function - {} branch address - {} conditional branch address\n",
+        functions + 1, branches, conditional);
 
     size_t bytes = 0;
 
-    for (auto& [addr, in] : r.code)
+    for (const auto& in : r.code | std::views::values)
         bytes += in.size;
 
-    fprintf(stderr, "; Code: %zu instructions, %zu bytes\n", r.code.size(), bytes);
-    fprintf(stderr, "; Jump tables: %zu, %zu entries followed - far pointers in the data: %zu\n",
-            r.tables, r.table_entries, r.far_ptrs);
-    fprintf(stderr, "; Strings: %zu - interrupt handlers installed: %zu\n", r.strings.size(), r.handlers);
-    fprintf(stderr, "; Not followed: %zu indirect or out of file branches - %zu paths into the middle of an instruction"
-                    " - %zu paths into invalid opcodes\n\n", r.unresolved, r.overlaps, r.invalid);
+    err("; Code: {} instructions, {} bytes\n", r.code.size(), bytes);
+    err("; Jump tables: {}, {} entries followed - far pointers in the data: {}\n",
+        r.tables, r.table_entries, r.far_ptrs);
+    err("; Strings: {} - interrupt handlers installed: {}\n", r.strings.size(), r.handlers);
+    err("; Not followed: {} indirect or out of file branches - {} paths into the middle of an instruction"
+        " - {} paths into invalid opcodes\n\n", r.unresolved, r.overlaps, r.invalid);
 }

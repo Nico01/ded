@@ -1,24 +1,17 @@
-#include "core.h"
-#include "utils.h"
-#include "insnfmt.h"
-
 #include <algorithm>
 #include <set>
+#include <span>
 
+#include "core.h"
+#include "insnfmt.h"
+#include "utils.h"
 
-static bool is_ah_or_ax(unsigned int r)
-{
-    return r == X86_REG_AH || r == X86_REG_AX || r == X86_REG_EAX;
-}
+namespace {
 
-static bool is_al_or_ax(unsigned int r)
-{
-    return r == X86_REG_AL || r == X86_REG_AX || r == X86_REG_EAX;
-}
-
-// Return true if the instruction writes the register, explicitly or implicitly
+// Return true if the instruction writes one of the registers, explicitly or
+// implicitly (Capstone lists the implicit writes too).
 template <typename Pred>
-static bool writes_reg(const cs_insn& insn, Pred pred)
+bool writes_reg(const cs_insn& insn, Pred pred)
 {
     const cs_detail *d = insn.detail;
 
@@ -36,115 +29,44 @@ static bool writes_reg(const cs_insn& insn, Pred pred)
     return false;
 }
 
-void Registers::set_reg(const cs_insn& insn)
-{
-    const cs_x86& x = insn.detail->x86;
-
-    // Only `mov reg, imm` gives a known value. `cmp ah, 0x4c` or `add ax, 1`
-    // have the same operand layout but are not assignments: anything else
-    // that writes AH just makes its value unknown.
-    if (insn.id != X86_INS_MOV || x.op_count != 2 ||
-        x.operands[0].type != X86_OP_REG || x.operands[1].type != X86_OP_IMM) {
-        if (writes_reg(insn, is_ah_or_ax))
-            this->ah_known = false;
-
-        if (writes_reg(insn, is_al_or_ax))
-            this->al_known = false;
-
-        return;
-    }
-
-    if (insn.detail->x86.op_count == 2) {
-        if (insn.detail->x86.operands[0].type == X86_OP_REG && insn.detail->x86.operands[1].type == X86_OP_IMM) {
-            uint16_t value = insn.detail->x86.operands[1].imm;
-
-            switch (insn.detail->x86.operands[0].reg) {
-            case X86_REG_AL:
-                this->al = value;
-                this->al_known = true;
-                break;
-            case X86_REG_AH:
-                this->ah = value;
-                this->ah_known = true;
-                break;
-            case X86_REG_AX:
-                this->ax = value;
-                this->ah_known = true;
-                this->al_known = true;
-                break;
-            case X86_REG_BL:
-                this->bl = value;
-                break;
-            case X86_REG_BH:
-                this->bh = value;
-                break;
-            case X86_REG_BX:
-                this->bx = value;
-                break;
-            case X86_REG_CL:
-                this->cl = value;
-                break;
-            case X86_REG_CH:
-                this->ch = value;
-                break;
-            case X86_REG_CX:
-                this->cx = value;
-                break;
-            case X86_REG_DL:
-                this->dl = value;
-                break;
-            case X86_REG_DH:
-                this->dh = value;
-                break;
-            case X86_REG_DX:
-                this->dx = value;
-                break;
-            default:
-                break;
-
-            }
-        }
-    }
-}
-
+bool is_ah_or_ax(unsigned int r) { return r == X86_REG_AH || r == X86_REG_AX || r == X86_REG_EAX; }
+bool is_al_or_ax(unsigned int r) { return r == X86_REG_AL || r == X86_REG_AX || r == X86_REG_EAX; }
 
 // A string the analysis recognised, printed as text instead of hex
-static void print_string(const Binary& b, uint64_t from, const Analyzer::Str& str, uint64_t to)
+void print_string(const Binary& b, uint64_t from, const Analyzer::Str& str, uint64_t to)
 {
-    printf("\n; str_%s: \"", b.addr_str(str.seg, str.off).c_str());
+    std::string text;
 
-    for (uint64_t i = from; i < to; ++i) {
-        uint8_t c = b.data[i];
-
+    for (const uint8_t c : std::span{b.data}.subspan(from, to - from)) {
         switch (c) {
-        case '\r': printf("\\r"); break;
-        case '\n': printf("\\n"); break;
-        case '\t': printf("\\t"); break;
-        case '"': printf("\\\""); break;
-        case '\\': printf("\\\\"); break;
+        case '\r': text += "\\r"; break;
+        case '\n': text += "\\n"; break;
+        case '\t': text += "\\t"; break;
+        case '"': text += "\\\""; break;
+        case '\\': text += "\\\\"; break;
         default:
             if (c >= 0x20 && c < 0x7f)
-                putchar(c);
+                text += static_cast<char>(c);
             else
-                printf("\\x%02x", c);
+                text += std::format("\\x{:02x}", c);
         }
     }
 
-    printf("\"\n");
+    out("\n; str_{}: \"{}\"\n", b.addr_str(str.seg, str.off), text);
 }
 
 // Print bytes [from, to) of the file as data. Data has no segment of its own:
 // it is shown relative to the nearest code segment that can address it.
-static void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, uint64_t to)
+void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, uint64_t to)
 {
     while (from < to) {
-        uint32_t linear = b.to_linear(from);
+        const uint32_t linear = b.to_linear(from);
         uint32_t base = linear & ~0xffffu;
         uint32_t best = 0x10000;
 
         // Segments wrap around at 1 MiB, like the addresses built from them
-        for (uint16_t seg : segs) {
-            uint32_t dist = (linear - seg * 16u) & 0xfffff;
+        for (const uint16_t seg : segs) {
+            const uint32_t dist = (linear - seg * 16u) & 0xfffff;
 
             if (linear <= 0xfffff && dist < best) {
                 best = dist;
@@ -152,19 +74,19 @@ static void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t f
             }
         }
 
-        uint32_t off = (linear - base) & 0xfffff;
-        size_t size = std::min<uint64_t>(to - from, 0x10000 - off);
+        const uint32_t off = (linear - base) & 0xfffff;
+        const size_t size = std::min<uint64_t>(to - from, 0x10000 - off);
 
-        hexdump(b, &b.data[from], base >> 4, off, size);
+        hexdump(b, std::span{b.data}.subspan(from, size), static_cast<uint16_t>(base >> 4), off);
 
         from += size;
     }
 }
 
-static void dump_data(const Binary& b, const Analyzer::Result& r, uint64_t from, uint64_t to)
+void dump_data(const Binary& b, const Analyzer::Result& r, uint64_t from, uint64_t to)
 {
     while (from < to) {
-        auto it = r.strings.lower_bound(from);
+        const auto it = r.strings.lower_bound(from);
 
         if (it == r.strings.end() || it->first >= to) {
             dump_hex(b, r.segs, from, to);
@@ -174,56 +96,89 @@ static void dump_data(const Binary& b, const Analyzer::Result& r, uint64_t from,
         if (it->first > from)
             dump_hex(b, r.segs, from, it->first);
 
-        uint64_t end = std::min(to, it->first + it->second.len);
+        const uint64_t end = std::min(to, it->first + it->second.len);
         print_string(b, it->first, it->second, end);
         from = end;
     }
 }
 
+} // namespace
+
+void Registers::set_reg(const cs_insn& insn)
+{
+    const cs_x86& x = insn.detail->x86;
+
+    // Only `mov reg, imm` gives a known value. `cmp ah, 0x4c` or `add ax, 1`
+    // have the same operand layout but are not assignments: anything else
+    // that writes AH or AL just makes its value unknown.
+    if (insn.id != X86_INS_MOV || x.op_count != 2 ||
+        x.operands[0].type != X86_OP_REG || x.operands[1].type != X86_OP_IMM) {
+        if (writes_reg(insn, is_ah_or_ax))
+            ah.reset();
+
+        if (writes_reg(insn, is_al_or_ax))
+            al.reset();
+
+        return;
+    }
+
+    const auto value = static_cast<uint16_t>(x.operands[1].imm);
+
+    switch (x.operands[0].reg) {
+    case X86_REG_AL:
+        al = static_cast<uint8_t>(value);
+        break;
+    case X86_REG_AH:
+        ah = static_cast<uint8_t>(value);
+        break;
+    case X86_REG_AX:
+        al = static_cast<uint8_t>(value);
+        ah = static_cast<uint8_t>(value >> 8);
+        break;
+    default:
+        break;
+    }
+}
+
 // Print the result of the analysis: the instructions reached by the traversal
 // as code, everything in between as data.
-void rt_print(const Binary& b, Disasm::Disassembler& d, const Analyzer::Result& r)
+void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Result& r)
 {
-    cs_insn *insn = cs_malloc(d.handle);
-
+    const auto insn = d.make_insn();
     uint64_t pos = b.image; // first byte not printed yet
 
-    for (auto& [address, in] : r.code) {
+    for (const auto& [address, in] : r.code) {
         if (address > pos)
             dump_data(b, r, pos, address);
 
-        auto label = r.labels.find(address);
-
-        if (label != r.labels.end())
+        if (const auto label = r.labels.find(address); label != r.labels.end())
             print_label(b, label->second);
 
         uint64_t addr = in.off;
         const uint8_t *code = &b.data[address];
-        size_t size = b.fsize - address;
+        size_t size = b.fsize() - address;
 
-        if (cs_disasm_iter(d.handle, &code, &size, &addr, insn))
+        if (cs_disasm_iter(d.handle, &code, &size, &addr, insn.get()))
             print_insn_r(*insn, b.addr_str(in.seg, in.off), in.ah, in.exit, in.note);
 
         pos = address + in.size;
     }
 
-    if (b.fsize > pos)
-        dump_data(b, r, pos, b.fsize);
-
-    cs_free(insn, 1);
+    if (b.fsize() > pos)
+        dump_data(b, r, pos, b.fsize());
 }
 
-void ls_disasm(const Binary& b, Disasm::Disassembler& d)
+void ls_disasm(const Binary& b, const Disasm::Disassembler& d)
 {
-    printf(".start:\n");
+    out(".start:\n");
 
     uint64_t file = b.entry;
     uint32_t seg = b.entry_seg;
     uint32_t off = b.entry_off;
 
-    cs_insn *insn = cs_malloc(d.handle);
+    const auto insn = d.make_insn();
 
-    while (file < b.fsize) {
+    while (file < b.fsize()) {
         // Past the end of the segment: go on in the next 64K
         if (off > 0xffff) {
             seg = (seg + 0x1000) & 0xffff;
@@ -232,16 +187,15 @@ void ls_disasm(const Binary& b, Disasm::Disassembler& d)
 
         uint64_t addr = off;
         const uint8_t *code = &b.data[file];
-        size_t size = std::min<size_t>(b.fsize - file, 0x10000 - off); // bytes left in the file and in the segment
+        // bytes left in the file and in the segment
+        size_t size = std::min<size_t>(b.fsize() - file, 0x10000 - off);
 
-        if (!cs_disasm_iter(d.handle, &code, &size, &addr, insn))
+        if (!cs_disasm_iter(d.handle, &code, &size, &addr, insn.get()))
             break;
 
-        print_insn(*insn, b.addr_str(seg, off));
+        print_insn(*insn, b.addr_str(static_cast<uint16_t>(seg), static_cast<uint16_t>(off)));
 
         file += insn->size;
         off += insn->size;
     }
-
-    cs_free(insn, 1);
 }

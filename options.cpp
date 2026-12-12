@@ -1,5 +1,9 @@
+#include <charconv>
+#include <cstdlib>
 #include <getopt.h>
+
 #include "options.h"
+#include "utils.h"
 
 Options::Options(int argc, char *argv[])
 {
@@ -9,7 +13,6 @@ Options::Options(int argc, char *argv[])
         switch (c) {
         case 'H':
             usage(argv[0]);
-            break;
         case 'm':
             mz = true;
             break;
@@ -22,40 +25,41 @@ Options::Options(int argc, char *argv[])
         case 'v':
             verbose = true;
             break;
-        case 'e':
+        case 'e': {
             entry = true;
-            ep = strtol(optarg, NULL, 16);
+            const std::string_view text{optarg};
+            std::from_chars(text.data(), text.data() + text.size(), ep, 16);
             break;
+        }
         case 's':
             syntax = true;
-            syntaxt = std::string {optarg};
+            syntax_name = optarg;
             break;
         case 'f':
-            filename = std::string {optarg};
+            filename = optarg;
             break;
         default:
-            usage(std::string {argv[0]});
+            usage(argv[0]);
         }
     }
 }
 
-void usage(std::string s)
+[[noreturn]] void usage(std::string_view program)
 {
-    fprintf(stderr,
-            "\nUsage: %s <option> -f <file>\n"
-            "\n\tOptions:\n"
-            "\n\t-H    display this information\n"
-            "\n\t-m    disassemble DOS MZ 16 bits executable\n"
-            "\n\t-h    if -m display the DOS MZ header\n"
-            "\n\t-r    disassemble file using recursive traversal algorithm (experimental)\n"
-            "\n\t-v    verbose mode: if -r display the list of addresses found\n"
-            "\n\t-e    specifies an entry point (offset in the file, hex)\n\n"
-            "\n\t-s    specifies instructions syntax (att, intel, masm) - default is 'intel'\n\n"
-            "\n\t-f    input file\n\n"
-            "\n\tNote:"
-            "\n\tif no flags are given the input file is treated as a headerless 16 bits\n"
-            "\texecutable (.COM) and the linear sweep algorithm is used.\n\n",
-            s.c_str());
+    err("\nUsage: {} <option> -f <file>\n"
+        "\n\tOptions:\n"
+        "\n\t-H    display this information\n"
+        "\n\t-m    disassemble DOS MZ 16 bits executable\n"
+        "\n\t-h    if -m display the DOS MZ header\n"
+        "\n\t-r    disassemble file using recursive traversal algorithm (experimental)\n"
+        "\n\t-v    verbose mode: if -r display the list of addresses found\n"
+        "\n\t-e    specifies an entry point (offset in the file, hex)\n\n"
+        "\n\t-s    specifies instructions syntax (att, intel, masm) - default is 'intel'\n\n"
+        "\n\t-f    input file\n\n"
+        "\n\tNote:"
+        "\n\tif no flags are given the input file is treated as a headerless 16 bits\n"
+        "\texecutable (.COM) and the linear sweep algorithm is used.\n\n",
+        program);
 
-    exit(EXIT_FAILURE);
+    std::exit(EXIT_FAILURE);
 }

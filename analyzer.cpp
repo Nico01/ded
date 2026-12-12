@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <array>
 #include <deque>
-#include <cstdio>
+#include <format>
+#include <ranges>
 #include <utility>
 #include <vector>
 
@@ -46,9 +48,10 @@ struct Loc {
     uint16_t off;
 };
 
-// Target of a direct branch or call. Return false if it is not known
-// (indirect branch) or if it is outside the file.
-bool get_target(const Binary& b, const cs_insn& insn, uint16_t seg, Loc& target, uint64_t& file, bool indirect = true)
+// Target of a direct branch or call, with its file offset. Nothing if it is
+// not known (indirect branch) or if it is outside the file.
+std::optional<std::pair<Loc, uint64_t>> get_target(const Binary& b, const cs_insn& insn, uint16_t seg,
+                                                   bool indirect = true)
 {
     const cs_x86& x = insn.detail->x86;
     Loc t;
@@ -56,36 +59,37 @@ bool get_target(const Binary& b, const cs_insn& insn, uint16_t seg, Loc& target,
     if (insn.id == X86_INS_LCALL || insn.id == X86_INS_LJMP) {
         // A .COM has no relocations: an absolute segment means nothing there
         if (b.type != Bin_type::Exe)
-            return false;
+            return std::nullopt;
 
         if (x.op_count != 2 || x.operands[0].type != X86_OP_IMM || x.operands[1].type != X86_OP_IMM)
-            return false;
+            return std::nullopt;
 
         t.seg = x.operands[0].imm;
         t.off = x.operands[1].imm;
     } else if (!indirect && x.op_count == 1 && x.operands[0].type != X86_OP_IMM) {
-        return false;
+        return std::nullopt;
     } else if (x.op_count == 1 && x.operands[0].type == X86_OP_IMM) {
         // Near: the target stays in the segment and wraps around at 64K
         t.seg = seg;
         t.off = x.operands[0].imm;
     } else {
-        return false;
+        return std::nullopt;
     }
 
-    if (!b.to_file(t.seg, t.off, file))
-        return false;
+    if (const auto file = b.to_file(t.seg, t.off))
+        return std::pair{t, *file};
 
-    target = t;
-    return true;
+    return std::nullopt;
 }
 
 void add_label(Analyzer::Result& r, csh handle, const cs_insn& insn, uint64_t from, uint16_t seg, Loc target,
                uint64_t file, Analyzer::Address_type type)
 {
-    auto [it, ok] = r.labels.try_emplace(file, Analyzer::Address(file, target.seg, target.off, false, type));
+    auto [it, ok] = r.labels.try_emplace(
+        file, Analyzer::Address{.value = file, .seg = target.seg, .off = target.off, .type = type});
 
-    it->second.xref.push_back(Analyzer::XRef(from, seg, insn.address, insn.id, cs_insn_name(handle, insn.id)));
+    it->second.xref.push_back(
+        Analyzer::XRef{from, seg, static_cast<uint16_t>(insn.address), insn.id, cs_insn_name(handle, insn.id)});
 
     // An address reached by a call is a function, whatever else jumps to it
     if (!ok && type == Analyzer::Address_type::Call && it->second.type != Analyzer::Address_type::Start)
@@ -97,7 +101,7 @@ void add_label(Analyzer::Result& r, csh handle, const cs_insn& insn, uint64_t fr
 bool decode(const Binary& b, csh handle, uint64_t file, uint16_t off, cs_insn *insn)
 {
     const uint8_t *code = &b.data[file];
-    size_t size = std::min<size_t>(b.fsize - file, 0x10000 - off);
+    size_t size = std::min<size_t>(b.fsize() - file, 0x10000 - off);
     uint64_t addr = off;
 
     return cs_disasm_iter(handle, &code, &size, &addr, insn) && insn->id != 0; // id 0: SKIPDATA
@@ -105,9 +109,11 @@ bool decode(const Binary& b, csh handle, uint64_t file, uint16_t off, cs_insn *i
 
 // Follow the control flow from every address in the work list. Each
 // instruction is decoded once: a path stops when it reaches one already seen.
-void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>& owned, std::deque<Loc>& work)
+void explore(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r,
+             std::vector<uint8_t>& owned, std::deque<Loc>& work)
 {
-    cs_insn *insn = cs_malloc(handle);
+    const csh handle = d.handle;
+    const auto insn = d.make_insn();
 
     while (!work.empty()) {
         Loc loc = work.front();
@@ -115,10 +121,9 @@ void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>
 
         Registers reg {}; // nothing is known about AH at the start of a path
 
-        uint64_t addr;
-
-        while (b.to_file(loc.seg, loc.off, addr)) {
-            if (r.code.count(addr))
+        while (const auto at = b.to_file(loc.seg, loc.off)) {
+            const uint64_t addr = *at;
+            if (r.code.contains(addr))
                 break;
 
             if (owned[addr]) {
@@ -126,7 +131,7 @@ void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>
                 break;
             }
 
-            if (!decode(b, handle, addr, loc.off, insn)) {
+            if (!decode(b, handle, addr, loc.off, insn.get())) {
                 ++r.invalid;
                 break;
             }
@@ -142,7 +147,7 @@ void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>
             }
 
             // A label is a join point: AH depends on the path taken to get here
-            if (r.labels.count(addr))
+            if (r.labels.contains(addr))
                 reg.invalidate();
 
             reg.set_reg(*insn);
@@ -150,7 +155,7 @@ void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>
             bool is_int = (insn->id == X86_INS_INT);
             uint8_t ah = reg.ah_value();
             bool exit = Analyzer::is_exit(*insn, ah);
-            Flow f = get_flow(handle, insn);
+            const Flow f = get_flow(handle, insn.get());
 
             r.code.emplace(addr, Analyzer::Insn { loc.seg, loc.off, insn->size, static_cast<uint8_t>(is_int ? ah : 0xff), exit, std::string() });
             r.segs.insert(loc.seg);
@@ -163,16 +168,13 @@ void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>
                 reg.invalidate();
 
             if (f.call || f.branch) {
-                Loc target;
-                uint64_t file;
+                if (const auto target = get_target(b, *insn, loc.seg, false)) {
+                    const Analyzer::Address_type type = f.call ? Analyzer::Address_type::Call
+                                                      : f.uncond ? Analyzer::Address_type::Jump
+                                                                 : Analyzer::Address_type::JmpX;
 
-                if (get_target(b, *insn, loc.seg, target, file, false)) {
-                    Analyzer::Address_type type = f.call ? Analyzer::Address_type::Call
-                                                : f.uncond ? Analyzer::Address_type::Jump
-                                                : Analyzer::Address_type::JmpX;
-
-                    add_label(r, handle, *insn, addr, loc.seg, target, file, type);
-                    work.push_back(target);
+                    add_label(r, handle, *insn, addr, loc.seg, target->first, target->second, type);
+                    work.push_back(target->first);
                 }
                 // An indirect branch is left to annotate(), which knows what
                 // the registers hold and can read a jump table.
@@ -188,8 +190,6 @@ void explore(const Binary& b, csh handle, Analyzer::Result& r, std::vector<bool>
             loc.off += insn->size;
         }
     }
-
-    cs_free(insn, 1);
 }
 
 // Registers whose value is known inside a block, and registers that hold a
@@ -206,7 +206,7 @@ struct Value {
 };
 
 struct Values {
-    Value r[8];
+    std::array<Value, 8> r{};
     Value ds; // segment registers, when known
     Value es;
 
@@ -448,7 +448,7 @@ struct Past {
     uint32_t id;
     uint16_t size;
     uint8_t op_count;
-    cs_x86_op operands[8];
+    std::array<cs_x86_op, 8> operands{};
 };
 
 // How many entries the table has, from the range check before the jump:
@@ -581,10 +581,12 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     if (idx.scale != entry)
         return 0;
 
-    uint64_t file;
+    const auto at = b.to_file(seg, static_cast<uint16_t>(table + idx.add));
 
-    if (!b.to_file(seg, static_cast<uint16_t>(table + idx.add), file))
+    if (!at)
         return 0;
+
+    const uint64_t file = *at;
 
     size_t count = table_size(past, scaled, idx.src);
 
@@ -597,9 +599,8 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     for (size_t i = 0; i < count; ++i) {
         uint64_t at = file + i * entry;
         Loc target;
-        uint64_t to;
 
-        if (at + entry > b.fsize)
+        if (at + entry > b.fsize())
             break;
 
         if (entry == 2) {
@@ -611,25 +612,25 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
             target = Loc { read16(b, at + 2), read16(b, at) };
         }
 
-        if (!b.to_file(target.seg, target.off, to))
+        const auto to = b.to_file(target.seg, target.off);
+
+        if (!to)
             break;
 
         // Without a range check the table is read until an entry stops
         // looking like code: the bytes after it are usually data.
-        if (!checked && r.code.count(to))
+        if (!checked && r.code.count(*to))
             break;
 
-        targets.push_back({ target, to });
+        targets.emplace_back(target, *to);
     }
 
     if (targets.empty() || (!checked && targets.size() < 2))
         return 0;
 
-    char note[160];
-    snprintf(note, sizeof(note), "; jump table at %s, %zu entries%s%s", b.addr_str(seg, table + idx.add).c_str(),
-             targets.size(), checked ? "" : " (no range check, guessed)",
-             assumed ? " (DS unknown, table assumed in the code segment)" : "");
-    in.note = note;
+    in.note = std::format("; jump table at {}, {} entries{}{}", b.addr_str(seg, table + idx.add),
+                          targets.size(), checked ? "" : " (no range check, guessed)",
+                          assumed ? " (DS unknown, table assumed in the code segment)" : "");
 
     Analyzer::Address_type type = (insn.id == X86_INS_CALL || insn.id == X86_INS_LCALL)
                                 ? Analyzer::Address_type::Call : Analyzer::Address_type::Jump;
@@ -687,26 +688,26 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
     else
         return false;
 
-    uint64_t file;
+    const auto at = b.to_file(seg, static_cast<uint16_t>(off));
 
-    if (!b.to_file(seg, static_cast<uint16_t>(off), file) || file + 4 > b.fsize)
+    if (!at || *at + 4 > b.fsize())
         return false;
 
-    if (!b.reloc.count(file + 2)) // the segment word must be relocated
+    const uint64_t file = *at;
+
+    if (!b.reloc.contains(file + 2)) // the segment word must be relocated
         return false;
 
-    Loc target { read16(b, file + 2), read16(b, file) };
-    uint64_t to;
+    const Loc target{read16(b, file + 2), read16(b, file)};
+    const auto to = b.to_file(target.seg, target.off);
 
-    if (!b.to_file(target.seg, target.off, to))
+    if (!to)
         return false;
 
-    char note[160];
-    snprintf(note, sizeof(note), "; far pointer at %s -> %s", b.addr_str(seg, off).c_str(),
-             b.addr_str(target.seg, target.off).c_str());
-    in.note = note;
+    in.note = std::format("; far pointer at {} -> {}", b.addr_str(seg, off),
+                          b.addr_str(target.seg, target.off));
 
-    add_label(r, handle, insn, addr, in.seg, target, to,
+    add_label(r, handle, insn, addr, in.seg, target, *to,
               insn.id == X86_INS_LCALL ? Analyzer::Address_type::Call : Analyzer::Address_type::Jump);
     work.push_back(target);
 
@@ -733,18 +734,21 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
     if (!v.r[2].known) // DX
         return false;
 
-    uint16_t off = v.r[2].value;
-    uint64_t file;
+    const uint16_t off = v.r[2].value;
+    const auto at = b.to_file(seg, off);
 
-    if (!b.to_file(seg, off, file))
+    if (!at)
         return false;
+
+    const uint64_t file = *at;
 
     if (ah == 0x25) { // set interrupt vector: DS:DX is the handler, AL the vector
         if (al < 0)
             return false;
 
-        auto [it, ok] = r.labels.try_emplace(file, Analyzer::Address(file, seg, off, false,
-                                                                     Analyzer::Address_type::Handler));
+        auto [it, ok] = r.labels.try_emplace(
+            file, Analyzer::Address{.value = file, .seg = seg, .off = off,
+                                    .type = Analyzer::Address_type::Handler});
 
         if (!ok && it->second.type != Analyzer::Address_type::Start &&
             it->second.type != Analyzer::Address_type::Call)
@@ -753,13 +757,10 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
         if (it->second.vector < 0)
             it->second.vector = al;
 
-        char what[32];
-        snprintf(what, sizeof(what), "set int 0x%02x vector", al);
-        it->second.xref.push_back(Analyzer::XRef(addr, in.seg, in.off, X86_INS_INT, what));
+        it->second.xref.push_back(Analyzer::XRef{
+            addr, in.seg, in.off, X86_INS_INT, std::format("set int {:#04x} vector", al)});
 
-        char note[96];
-        snprintf(note, sizeof(note), "; int 0x%02x handler at %s", al, b.addr_str(seg, off).c_str());
-        in.note = note;
+        in.note = std::format("; int {:#04x} handler at {}", al, b.addr_str(seg, off));
 
         work.push_back(Loc { seg, off });
         ++r.handlers;
@@ -784,7 +785,7 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
 
     // The string ends at the terminator, at the end of the segment, or at the
     // end of the file. Bytes that are not text mean DX was not a string.
-    uint64_t limit = std::min<uint64_t>(b.fsize, file + (0x10000 - off));
+    uint64_t limit = std::min<uint64_t>(b.fsize(), file + (0x10000 - off));
     uint64_t end = file;
 
     while (end < limit && b.data[end] != term) {
@@ -805,9 +806,7 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
     if (!ok && len > it->second.len)
         it->second.len = len;
 
-    char note[96];
-    snprintf(note, sizeof(note), "; %s at %s", what, b.addr_str(seg, off).c_str());
-    in.note = note;
+    in.note = std::format("; {} at {}", what, b.addr_str(seg, off));
     return false;
 }
 
@@ -815,9 +814,10 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
 // and resolve indirect branches through jump tables. A label found after its
 // instruction was decoded makes the registers unknown there: if that turns an
 // exit into an ordinary call, the code after it must be explored.
-bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work)
+bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r, std::deque<Loc>& work)
 {
-    cs_insn *insn = cs_malloc(handle);
+    const csh handle = d.handle;
+    const auto insn = d.make_insn();
 
     Registers reg {};
     Values values;
@@ -828,19 +828,19 @@ bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>&
     size_t unresolved = 0;
 
     for (auto& [addr, in] : r.code) {
-        if (!falls || addr != expected || r.labels.count(addr)) {
+        if (!falls || addr != expected || r.labels.contains(addr)) {
             reg.invalidate();
             values.clear();
             past.clear();
         }
 
-        if (!decode(b, handle, addr, in.off, insn))
+        if (!decode(b, handle, addr, in.off, insn.get()))
             continue;
 
         reg.set_reg(*insn);
         track(values, *insn, addr, b, in.seg);
 
-        Flow f = get_flow(handle, insn);
+        const Flow f = get_flow(handle, insn.get());
 
         if (insn->id == X86_INS_INT) {
             uint8_t ah = reg.ah_value();
@@ -862,10 +862,7 @@ bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>&
         }
 
         if (f.call || f.branch) {
-            Loc target;
-            uint64_t file;
-
-            if (!get_target(b, *insn, in.seg, target, file)) {
+            if (!get_target(b, *insn, in.seg)) {
                 if (in.note.empty() &&
                     (follow_table(b, handle, r, work, *insn, addr, values, past, in) > 0 ||
                      follow_far(b, handle, r, work, *insn, addr, values, in)))
@@ -891,7 +888,7 @@ bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>&
             }
         }
 
-        Past p { in.off, insn->id, insn->size, insn->detail->x86.op_count, {} };
+        Past p{in.off, insn->id, insn->size, insn->detail->x86.op_count, {}};
 
         for (int i = 0; i < p.op_count && i < 8; ++i)
             p.operands[i] = insn->detail->x86.operands[i];
@@ -904,8 +901,6 @@ bool annotate(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>&
         falls = !(f.uncond || f.ret || in.exit);
         expected = addr + in.size;
     }
-
-    cs_free(insn, 1);
 
     r.unresolved = unresolved;
 
@@ -930,15 +925,18 @@ bool Analyzer::is_exit(const cs_insn& insn, uint8_t ah)
     }
 }
 
-Analyzer::Result Analyzer::analyze(const Binary& b, Disasm::Disassembler& d)
+Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& d)
 {
     Analyzer::Result r;
 
-    r.labels.emplace(b.entry, Analyzer::Address(b.entry, b.entry_seg, b.entry_off, false, Analyzer::Address_type::Start));
+    r.labels.emplace(b.entry, Analyzer::Address{.value = b.entry, .seg = b.entry_seg,
+                                                .off = b.entry_off, .type = Analyzer::Address_type::Start});
     r.segs.insert(b.entry_seg);
 
-    std::vector<bool> owned(b.fsize, false); // bytes that belong to a decoded instruction
-    std::deque<Loc> work { Loc { b.entry_seg, b.entry_off } };
+    // Bytes that belong to a decoded instruction. Not vector<bool>: its
+    // bit-packed proxy is slow, and this is indexed for every byte.
+    std::vector<uint8_t> owned(b.fsize(), false);
+    std::deque<Loc> work{{b.entry_seg, b.entry_off}};
 
     // A relocated word with a word before it is a far pointer in the data:
     // a function pointer table, a handler, a vtable. Follow it.
@@ -946,32 +944,30 @@ Analyzer::Result Analyzer::analyze(const Binary& b, Disasm::Disassembler& d)
         if (file < b.image + 2)
             continue;
 
-        Loc target { read16(b, file), read16(b, file - 2) };
-        uint64_t to;
+        const Loc target{read16(b, file), read16(b, file - 2)};
+        const auto to = b.to_file(target.seg, target.off);
 
-        if (!b.to_file(target.seg, target.off, to) || to == b.entry)
+        if (!to || *to == b.entry)
             continue;
 
-        auto [it, ok] = r.labels.try_emplace(to, Analyzer::Address(to, target.seg, target.off, false,
-                                                                    Analyzer::Address_type::Call));
+        auto [it, ok] = r.labels.try_emplace(
+            *to, Analyzer::Address{.value = *to, .seg = target.seg, .off = target.off,
+                                   .type = Analyzer::Address_type::Call});
 
-        uint32_t linear = b.to_linear(file - 2);
-        it->second.xref.push_back(Analyzer::XRef(file - 2, linear >> 4, linear & 0xf, 0, "far pointer"));
+        const uint32_t linear = b.to_linear(file - 2);
+        it->second.xref.push_back(Analyzer::XRef{file - 2, static_cast<uint16_t>(linear >> 4),
+                                                 static_cast<uint16_t>(linear & 0xf), 0, "far pointer"});
         work.push_back(target);
         ++r.far_ptrs;
     }
 
     do {
-        explore(b, d.handle, r, owned, work);
-    } while (annotate(b, d.handle, r, work));
+        explore(b, d, r, owned, work);
+    } while (annotate(b, d, r, work));
 
     for (auto& [addr, label] : r.labels) {
-        label.visited = (r.code.count(addr) != 0);
-
-        std::sort(label.xref.begin(), label.xref.end(), [](const Analyzer::XRef& x, const Analyzer::XRef& y)
-        {
-            return x.address < y.address;
-        });
+        label.visited = r.code.contains(addr);
+        std::ranges::sort(label.xref, {}, &Analyzer::XRef::address);
     }
 
     return r;

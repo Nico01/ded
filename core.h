@@ -1,40 +1,25 @@
-#ifndef DED_CORE_H
-#define DED_CORE_H
+#pragma once
 
 #include <cstdint>
+#include <optional>
 
-#include "binary.h"
 #include "analyzer.h"
+#include "binary.h"
 #include "disassembler.h"
 
-/*
-enum class Reg_name {
-    AL, AH, AX, BL, BH, BX, CL, CH, CX, DL, DH, DX, SP, BP, SI, DI, ES, CS, SS, DS
-};
-*/
-
+// What is known about AH and AL inside a block: nothing, until a
+// `mov ah/al/ax, imm` is seen.
 struct Registers {
-    union { struct { uint8_t al; uint8_t ah; }; uint16_t ax; };
-    union { struct { uint8_t bl; uint8_t bh; }; uint16_t bx; };
-    union { struct { uint8_t cl; uint8_t ch; }; uint16_t cx; };
-    union { struct { uint8_t dl; uint8_t dh; }; uint16_t dx; };
-
-//    uint16_t sp, bp, si, di;
-//    uint16_t es, cs, ss, ds;
-
-    bool ah_known = false; // false until a `mov ah/ax, imm` is seen
-    bool al_known = false; // false until a `mov al/ax, imm` is seen
+    std::optional<uint8_t> ah;
+    std::optional<uint8_t> al;
 
     void set_reg(const cs_insn& insn);
-    void invalidate() { ah_known = al_known = false; }
+    void invalidate() noexcept { ah.reset(); al.reset(); }
 
     // 0xff means "unknown" to print_insn_r
-    uint8_t ah_value() const { return ah_known ? ah : 0xff; }
-    int al_value() const { return al_known ? al : -1; }
+    [[nodiscard]] uint8_t ah_value() const noexcept { return ah.value_or(0xff); }
+    [[nodiscard]] int al_value() const noexcept { return al ? *al : -1; }
 };
 
-
-void rt_print(const Binary& b, Disasm::Disassembler& d, const Analyzer::Result& r);
-void ls_disasm(const Binary& b, Disasm::Disassembler& d);
-
-#endif // DED_CORE_H
+void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Result& r);
+void ls_disasm(const Binary& b, const Disasm::Disassembler& d);

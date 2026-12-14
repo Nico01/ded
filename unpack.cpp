@@ -291,8 +291,8 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
 
     // The compressed data follows the decompressor's lookup tables, whose
     // tail is a distinctive byte sequence; search for it near the entry
-    // point. With "extra" compression in v1.14+ the tables are scrambled,
-    // so fall back to the paragraph count the stub itself uses.
+    // point. With "extra" compression in v1.15 the tables are scrambled
+    // and the signature is absent; see the trial decoding below.
     static constexpr uint8_t signature[] = {
         0x01, 0x02, 0x00, 0x00, 0x03, 0x04, 0x05, 0x06, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x08, 0x09, 0x0a, 0x0b,
@@ -306,91 +306,123 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
             break;
         }
     }
-    if (start == 0) {
-        if (image + 0x4f > data.size())
-            fail(version + ": decompressor stub is truncated");
+    // PKLITE 1.15 with "extra" compression scrambles the stub tables, so
+    // the signature above is not present and the paragraph count at
+    // image+0x4e (the documented fallback) points into scrambled data.
+    // In that case the compressed data is located by trial: every
+    // paragraph-aligned offset in the stub area is decoded, and a
+    // candidate is accepted only if the stream, the relocation table
+    // and the 8-byte footer together end exactly at the end of the
+    // file, with entry point and relocations inside the image.
+    auto decode_at = [&](size_t start, bool require_eof) -> Unpacked {
+        Bit_reader in{data, start, data.size()};
+        Unpacked u;
+        u.description = version + (extra ? ", extra" : "") + (large ? ", large" : ", small");
+
+        for (;;) {
+            if (!in.bit()) { // 0: literal byte
+                uint8_t b = in.byte();
+                if (extra)
+                    b ^= static_cast<uint8_t>(in.bits); // bits left in tag word
+                if (u.image.size() >= max_image)
+                    fail(version + ": decompressed image is implausibly large");
+                u.image.push_back(b);
+                continue;
+            }
+            const int code = large ? decode(in, pklite_lengths_large)
+                                   : decode(in, pklite_lengths_small);
+            size_t length;
+            if (code >= 0) {
+                length = static_cast<size_t>(code);
+            } else { // special length
+                const uint8_t b = in.byte();
+                if (b == 0xff)
+                    break; // end of stream
+                if (b == 0xfe && large)
+                    continue; // segment-normalisation marker
+                if (b > 252)
+                    fail(version + ": uncompressed-region feature is not supported");
+                length = static_cast<size_t>(b) + (large ? 25 : 10);
+            }
+            const size_t high = (length == 2) ? 0 : static_cast<size_t>(decode(in, pklite_offsets));
+            const size_t offset = (high << 8) | in.byte();
+            copy_match(u.image, offset, length, version.c_str());
+        }
+
+        // Compressed relocation table, then an 8-byte footer with the original
+        // SS:SP and CS:IP.
+        size_t pos = in.pos;
+        if (extra) {
+            uint32_t segment = 0;
+            for (;;) {
+                const uint16_t count = rd16(data, pos);
+                pos += 2;
+                if (count == 0xffff)
+                    break;
+                for (uint16_t i = 0; i < count; ++i) {
+                    const uint16_t offset = rd16(data, pos);
+                    pos += 2;
+                    u.reloc.insert(static_cast<uint64_t>(segment) * 16 + offset);
+                }
+                segment += 0xfff;
+            }
+        } else {
+            for (;;) {
+                if (pos >= data.size())
+                    fail(version + ": relocation table is truncated");
+                const uint8_t count = data[pos++];
+                if (count == 0)
+                    break;
+                const uint16_t segment = rd16(data, pos);
+                pos += 2;
+                for (uint8_t i = 0; i < count; ++i) {
+                    const uint16_t offset = rd16(data, pos);
+                    pos += 2;
+                    u.reloc.insert(static_cast<uint64_t>(segment) * 16 + offset);
+                }
+            }
+        }
+        u.ss = rd16(data, pos);
+        u.sp = rd16(data, pos + 2);
+        u.cs = rd16(data, pos + 4);
+        u.ip = rd16(data, pos + 6);
+        if (require_eof && pos + 8 != data.size())
+            fail(version + ": trailing data after the PKLITE footer");
+        check_relocs(u, version.c_str());
+        return u;
+    };
+
+    if (start != 0)
+        return decode_at(start, false);
+
+    std::vector<Unpacked> found;
+    auto try_candidate = [&](size_t candidate) {
+        if (candidate <= image || candidate >= data.size())
+            return;
+        try {
+            Unpacked u = decode_at(candidate, true);
+            for (const Unpacked& other : found)
+                if (other.image == u.image && other.reloc == u.reloc &&
+                    other.cs == u.cs && other.ip == u.ip)
+                    return;
+            found.push_back(std::move(u));
+        } catch (const std::runtime_error&) {
+            // Not the start of the compressed data; keep looking.
+        }
+    };
+    if (image + 0x4f <= data.size()) {
         const long paras = static_cast<long>(header_paragraphs) + data[image + 0x4e] - 0x10;
-        if (paras <= 0)
-            fail(version + ": cannot locate the compressed data");
-        start = static_cast<size_t>(paras) * 16;
+        if (paras > 0)
+            try_candidate(static_cast<size_t>(paras) * 16);
     }
-    if (start <= image || start >= data.size())
-        fail(version + ": compressed data is outside the file");
-
-    Bit_reader in{data, start, data.size()};
-    Unpacked u;
-    u.description = version + (extra ? ", extra" : "") + (large ? ", large" : ", small");
-
-    for (;;) {
-        if (!in.bit()) { // 0: literal byte
-            uint8_t b = in.byte();
-            if (extra)
-                b ^= static_cast<uint8_t>(in.bits); // bits left in tag word
-            if (u.image.size() >= max_image)
-                fail(version + ": decompressed image is implausibly large");
-            u.image.push_back(b);
-            continue;
-        }
-        const int code = large ? decode(in, pklite_lengths_large)
-                               : decode(in, pklite_lengths_small);
-        size_t length;
-        if (code >= 0) {
-            length = static_cast<size_t>(code);
-        } else { // special length
-            const uint8_t b = in.byte();
-            if (b == 0xff)
-                break; // end of stream
-            if (b == 0xfe && large)
-                continue; // segment-normalisation marker
-            if (b > 252)
-                fail(version + ": uncompressed-region feature is not supported");
-            length = static_cast<size_t>(b) + (large ? 25 : 10);
-        }
-        const size_t high = (length == 2) ? 0 : static_cast<size_t>(decode(in, pklite_offsets));
-        const size_t offset = (high << 8) | in.byte();
-        copy_match(u.image, offset, length, version.c_str());
-    }
-
-    // Compressed relocation table, then an 8-byte footer with the original
-    // SS:SP and CS:IP.
-    size_t pos = in.pos;
-    if (extra) {
-        uint32_t segment = 0;
-        for (;;) {
-            const uint16_t count = rd16(data, pos);
-            pos += 2;
-            if (count == 0xffff)
-                break;
-            for (uint16_t i = 0; i < count; ++i) {
-                const uint16_t offset = rd16(data, pos);
-                pos += 2;
-                u.reloc.insert(static_cast<uint64_t>(segment) * 16 + offset);
-            }
-            segment += 0xfff;
-        }
-    } else {
-        for (;;) {
-            if (pos >= data.size())
-                fail(version + ": relocation table is truncated");
-            const uint8_t count = data[pos++];
-            if (count == 0)
-                break;
-            const uint16_t segment = rd16(data, pos);
-            pos += 2;
-            for (uint8_t i = 0; i < count; ++i) {
-                const uint16_t offset = rd16(data, pos);
-                pos += 2;
-                u.reloc.insert(static_cast<uint64_t>(segment) * 16 + offset);
-            }
-        }
-    }
-    u.ss = rd16(data, pos);
-    u.sp = rd16(data, pos + 2);
-    u.cs = rd16(data, pos + 4);
-    u.ip = rd16(data, pos + 6);
-
-    check_relocs(u, version.c_str());
-    return u;
+    for (size_t candidate = image + 256;
+         candidate < data.size() && candidate <= image + 1024; candidate += 16)
+        try_candidate(candidate);
+    if (found.size() == 1)
+        return found.front();
+    if (found.size() > 1)
+        fail(version + ": compressed data location is ambiguous");
+    fail(version + ": cannot locate the compressed data");
 }
 
 } // namespace

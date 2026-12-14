@@ -138,7 +138,7 @@ void print_insn(const cs_insn& insn, const std::string& addr)
 }
 
 void print_insn_r(const cs_insn& insn, const std::string& addr, uint8_t r_ah, bool exit,
-                  const std::string& note)
+                  const std::string& note, const std::string& operand)
 {
     std::string comment;
 
@@ -165,10 +165,32 @@ void print_insn_r(const cs_insn& insn, const std::string& addr, uint8_t r_ah, bo
     else if (!note.empty())
         comment += "," + note.substr(1); // "; Display string, string at ..."
 
-    out("{}:\t {:<20}\t{}  {} {}\n", addr, opcodes_str(insn), insn.mnemonic, insn.op_str, comment);
+    // A direct branch or call shows the name of its target label, when the
+    // target has one, instead of the raw address Capstone decoded
+    out("{}:\t {:<20}\t{}  {} {}\n", addr, opcodes_str(insn), insn.mnemonic,
+        operand.empty() ? insn.op_str : operand.c_str(), comment);
 
     if (exit)
         out("========\n");
+}
+
+std::string label_name(const Binary& b, const Analyzer::Address& a)
+{
+    using enum Analyzer::Address_type;
+
+    switch (a.type) {
+    case Start:
+        return ".start";
+    case Call:
+        return "sub_" + b.addr_str(a.seg, a.off);
+    case Handler:
+        return "handler_" + b.addr_str(a.seg, a.off);
+    case Jump:
+    case JmpX:
+        return "loc_" + b.addr_str(a.seg, a.off);
+    default:
+        return {};
+    }
 }
 
 void print_label(const Binary& b, const Analyzer::Address& a)
@@ -182,25 +204,25 @@ void print_label(const Binary& b, const Analyzer::Address& a)
         out("]\n");
     };
 
-    const std::string addr = b.addr_str(a.seg, a.off);
+    const std::string name = label_name(b, a);
 
     using enum Analyzer::Address_type;
 
     switch (a.type) {
     case Start:
-        out("; .start:\n");
+        out("; {}:\n", name);
         break;
     case Call:
-        out("\n\n; sub_{} ~ ", addr);
+        out("\n\n; {} ~ ", name);
         xref();
         break;
     case Handler:
-        out("\n\n; handler_{} (int {:#04x}) ~ ", addr, a.vector);
+        out("\n\n; {} (int {:#04x}) ~ ", name, a.vector);
         xref();
         break;
     case Jump:
     case JmpX:
-        out("\n; loc_{} ~ ", addr);
+        out("\n; {} ~ ", name);
         xref();
         break;
     default:

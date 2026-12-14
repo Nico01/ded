@@ -909,6 +909,20 @@ bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& 
 
 } // namespace
 
+std::optional<uint64_t> Analyzer::direct_target(csh handle, const Binary& b, const cs_insn& insn,
+                                                uint16_t seg)
+{
+    const Flow f = get_flow(handle, &insn);
+
+    if (!f.call && !f.branch)
+        return std::nullopt;
+
+    if (const auto target = get_target(b, insn, seg, false))
+        return target->second;
+
+    return std::nullopt;
+}
+
 bool Analyzer::is_exit(const cs_insn& insn, uint8_t ah)
 {
     if (insn.id != X86_INS_INT)

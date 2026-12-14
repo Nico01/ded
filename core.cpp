@@ -158,8 +158,20 @@ void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Re
         const uint8_t *code = &b.data[address];
         size_t size = b.fsize() - address;
 
-        if (cs_disasm_iter(d.handle, &code, &size, &addr, insn.get()))
-            print_insn_r(*insn, b.addr_str(in.seg, in.off), in.ah, in.exit, in.note);
+        if (cs_disasm_iter(d.handle, &code, &size, &addr, insn.get())) {
+            std::string operand;
+
+            if (const auto target = Analyzer::direct_target(d.handle, b, *insn, in.seg)) {
+                // Only name a target an instruction actually starts at: one
+                // landing inside another instruction has no label line in
+                // the listing, and its raw address says so more honestly
+                if (const auto label = r.labels.find(*target);
+                    label != r.labels.end() && label->second.visited)
+                    operand = label_name(b, label->second);
+            }
+
+            print_insn_r(*insn, b.addr_str(in.seg, in.off), in.ah, in.exit, in.note, operand);
+        }
 
         pos = address + in.size;
     }

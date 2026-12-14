@@ -70,4 +70,9 @@ Result analyze(const Binary& b, const Disasm::Disassembler& d);
 // Return true if the instruction terminates the program (ah: 0xff if unknown)
 bool is_exit(const cs_insn& insn, uint8_t ah);
 
+// File offset a direct branch or call goes to, when it lands inside the file.
+// Nothing for other instructions, indirect branches and targets outside.
+std::optional<uint64_t> direct_target(csh handle, const Binary& b, const cs_insn& insn,
+                                      uint16_t seg);
+
 } // Analyzer

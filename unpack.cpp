@@ -92,7 +92,11 @@ void check_relocs(const Unpacked& u, const char* who)
         if (r + 2 > u.image.size())
             fail(std::format("{}: relocation at {:#x} is outside the decompressed image",
                              who, r));
-    if (static_cast<uint32_t>(u.cs) * 16 + u.ip >= u.image.size() && !u.image.empty())
+    // The entry linear address wraps at 20 bits like a real 8086: a
+    // COM-derived program packed as MZ can legitimately start at
+    // fff0:0100, which is linear 0 (the PSP-relative COM entry).
+    const uint32_t entry = (static_cast<uint32_t>(u.cs) * 16 + u.ip) & 0xfffff;
+    if (entry >= u.image.size() && !u.image.empty())
         fail(std::format("{}: original entry point {:04x}:{:04x} is outside the "
                          "decompressed image", who, u.cs, u.ip));
 }
@@ -195,21 +199,23 @@ std::optional<Unpacked> try_lzexe(const std::vector<uint8_t>& data, size_t image
             u.reloc.insert(cur);
         }
     } else {
-        // EXEPACK-style groups: count, segment, then that many offsets.
-        for (;;) {
+        // The 0.90 table is 16 fixed frames, one per 64K of image, with
+        // no segment word: for frame f, a u16 count followed by that
+        // many u16 offsets, each relocation at linear f*0x10000+offset.
+        // (Verified against genuine 0.90 samples; this differs from the
+        // 0.91 delta scheme above and from EXEPACK-style groups.)
+        for (uint64_t frame = 0; frame < 16; ++frame) {
+            if (pos + 2 > reloc_end)
+                fail("LZEXE 0.90: relocation table is truncated");
             const uint16_t count = rd16(data, pos);
             pos += 2;
-            if (count == 0)
-                break;
-            const uint16_t segment = rd16(data, pos);
-            pos += 2;
+            if (pos + static_cast<size_t>(count) * 2 > reloc_end)
+                fail("LZEXE 0.90: relocation table is truncated");
             for (uint16_t i = 0; i < count; ++i) {
                 const uint16_t offset = rd16(data, pos);
                 pos += 2;
-                u.reloc.insert(static_cast<uint64_t>(segment) * 16 + offset);
+                u.reloc.insert(frame * 0x10000 + offset);
             }
-            if (pos > reloc_end + 2)
-                fail("LZEXE 0.90: relocation table is truncated");
         }
     }
 

@@ -13,6 +13,7 @@ struct Options {
     bool verbose = false;
     bool entry = false;
     bool syntax = false;
+    bool no_unpack = false;
     uint64_t ep = 0;
 
     Options(int argc, char *argv[]);

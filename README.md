@@ -12,6 +12,8 @@ Options:
     -e    specifies an entry point
     -s    specifies instructions syntax (att, intel, masm) - default is 'intel'
     -f    input file
+    -U, --no-unpack
+          do not decompress LZEXE/PKLITE-packed executables
 
 Note:
     if no flags are given the input file is treated as a headerless 16 bits

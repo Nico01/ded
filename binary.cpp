@@ -5,6 +5,7 @@
 #include <type_traits>
 
 #include "binary.h"
+#include "unpack.h"
 #include "utils.h"
 
 namespace {
@@ -47,12 +48,28 @@ Binary::Binary(const Options& o)
 
         if (header.signature != MZ_Signature)
             throw std::runtime_error{std::format("{}: File format not recognized", o.filename)};
+
+        // An explicit -e points into the file as given, so it also turns
+        // unpacking off; -U/--no-unpack does the same on its own.
+        if (!o.no_unpack && !o.entry) {
+            if (auto u = try_unpack(data)) {
+                packed = u->description;
+                packed_size = fsize();
+                data = std::move(u->image);
+                reloc = std::move(u->reloc);
+                header.cs = u->cs;
+                header.ip = u->ip;
+                header.ss = u->ss;
+                header.sp = u->sp;
+                header.num_relocs = static_cast<uint16_t>(reloc.size());
+            }
+        }
     }
 
     set_entry(o); // sets image and org, which relocate() needs
     set_exe_size(o);
 
-    if (o.mz && header.num_relocs)
+    if (o.mz && header.num_relocs && packed.empty())
         relocate();
 
     if (o.mz && o.hdr)
@@ -65,7 +82,8 @@ void Binary::set_entry(const Options& o)
     org = 0x100; // a .COM is loaded after the PSP
 
     if (o.mz) {
-        image = static_cast<uint64_t>(header.header_paragraphs) * 16;
+        // A decompressed image has no header in front of it any more.
+        image = packed.empty() ? static_cast<uint64_t>(header.header_paragraphs) * 16 : 0;
         org = 0;
 
         if (image >= fsize())
@@ -136,7 +154,7 @@ std::string Binary::addr_str(uint16_t seg, uint16_t off) const
 
 void Binary::set_exe_size(const Options& o)
 {
-    if (!o.mz) {
+    if (!o.mz || !packed.empty()) {
         size = fsize();
         return;
     }
@@ -178,6 +196,9 @@ void Binary::relocate()
 
 void Binary::disp_header() const
 {
+    if (!packed.empty())
+        err("Packed with {}, decompressed to {} bytes; header values below are "
+            "the original program's\n\n", packed, fsize());
     err("DOS Header:\n"
         "Magic number                    {:#x}\n"
         "Bytes in last pages             {:#x}\n"
@@ -198,6 +219,14 @@ void Binary::disp_header() const
 
     if (!header.num_relocs)
         return;
+
+    if (!packed.empty()) {
+        err("Relocated words (offsets in the decompressed image):\n");
+        for (const uint64_t x : reloc)
+            err("\t{:#08x}\n", x);
+        err("_________________________________________\n\n");
+        return;
+    }
 
     err("Relocations table:\n\toffset:segment\n");
 

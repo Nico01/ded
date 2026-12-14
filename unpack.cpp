@@ -1,0 +1,414 @@
+#include <cstring>
+#include <format>
+#include <stdexcept>
+#include <utility>
+
+#include "unpack.h"
+
+namespace {
+
+constexpr size_t max_image = 16u << 20; // sanity cap, DOS programs are smaller
+
+[[noreturn]] void fail(const std::string& msg)
+{
+    throw std::runtime_error{msg + " (use -U/--no-unpack to analyse the packed file as-is)"};
+}
+
+uint16_t rd16(const std::vector<uint8_t>& d, size_t pos)
+{
+    if (pos + 2 > d.size())
+        fail("packed executable is truncated");
+    return static_cast<uint16_t>(d[pos] | (d[pos + 1] << 8));
+}
+
+// Tag-bit reader shared by both formats: bits come from 16-bit little-endian
+// words interleaved in the byte stream, least significant bit first. The
+// next tag word is loaded as soon as the current one runs out, even if the
+// following items are plain bytes; that is how the original decompressors
+// behave and the stream layout depends on it.
+struct Bit_reader {
+    const std::vector<uint8_t>& data;
+    size_t pos;          // next unread byte
+    size_t end;          // one past the last byte of the compressed stream
+    uint16_t tag = 0;
+    int bits = 0;        // bits left in tag, 1..16 once started
+
+    Bit_reader(const std::vector<uint8_t>& d, size_t start, size_t e)
+        : data{d}, pos{start}, end{e}
+    {
+        refill();
+    }
+
+    void refill()
+    {
+        // Tolerate a short final word; byte() and the end-of-stream checks
+        // still catch genuinely truncated streams.
+        tag = 0;
+        if (pos < end)
+            tag = data[pos];
+        if (pos + 1 < end)
+            tag |= static_cast<uint16_t>(data[pos + 1] << 8);
+        pos += 2;
+        bits = 16;
+    }
+
+    int bit()
+    {
+        const int b = tag & 1;
+        tag >>= 1;
+        if (--bits == 0)
+            refill();
+        return b;
+    }
+
+    uint8_t byte()
+    {
+        if (pos >= end)
+            fail("compressed stream is truncated");
+        return data[pos++];
+    }
+
+    uint16_t word()
+    {
+        const uint16_t lo = byte();
+        return static_cast<uint16_t>(lo | (byte() << 8));
+    }
+};
+
+void copy_match(std::vector<uint8_t>& out, size_t offset, size_t length, const char* who)
+{
+    if (offset == 0 || offset > out.size())
+        fail(std::format("{}: match offset {} with only {} bytes decompressed",
+                         who, offset, out.size()));
+    if (out.size() + length > max_image)
+        fail(std::format("{}: decompressed image is implausibly large", who));
+    for (size_t i = 0; i < length; ++i)
+        out.push_back(out[out.size() - offset]);
+}
+
+void check_relocs(const Unpacked& u, const char* who)
+{
+    for (const uint64_t r : u.reloc)
+        if (r + 2 > u.image.size())
+            fail(std::format("{}: relocation at {:#x} is outside the decompressed image",
+                             who, r));
+    if (static_cast<uint32_t>(u.cs) * 16 + u.ip >= u.image.size() && !u.image.empty())
+        fail(std::format("{}: original entry point {:04x}:{:04x} is outside the "
+                         "decompressed image", who, u.cs, u.ip));
+}
+
+// ---------------------------------------------------------------- LZEXE ---
+
+std::vector<uint8_t> lzexe_decompress(const std::vector<uint8_t>& data, size_t start, size_t end)
+{
+    Bit_reader in{data, start, end};
+    std::vector<uint8_t> out;
+
+    for (;;) {
+        if (in.bit()) { // 1: literal byte
+            if (out.size() >= max_image)
+                fail("LZEXE: decompressed image is implausibly large");
+            out.push_back(in.byte());
+            continue;
+        }
+        if (!in.bit()) { // 00xx: short match, length 2..5, offset 1..256
+            const size_t length = 2 + static_cast<size_t>((in.bit() << 1) | in.bit());
+            const size_t offset = 256 - in.byte();
+            copy_match(out, offset, length, "LZEXE");
+            continue;
+        }
+        // 01: combined distance/length word
+        const uint16_t w = in.word();
+        const size_t offset = 8192 - (((w >> 11) & 0x1f) << 8 | (w & 0xff));
+        const unsigned length_code = (w >> 8) & 7;
+        if (length_code) {
+            copy_match(out, offset, length_code + 2, "LZEXE");
+            continue;
+        }
+        const uint8_t b = in.byte();
+        if (b == 0)
+            break; // end of stream
+        if (b == 1)
+            continue; // segment-normalisation marker, nothing to do here
+        copy_match(out, offset, static_cast<size_t>(b) + 1, "LZEXE");
+    }
+    return out;
+}
+
+std::optional<Unpacked> try_lzexe(const std::vector<uint8_t>& data, size_t image,
+                                  uint16_t cs, uint16_t ip)
+{
+    if (data.size() < 0x20 || std::memcmp(&data[0x1c], "LZ", 2) != 0)
+        return std::nullopt;
+    const bool v91 = std::memcmp(&data[0x1e], "91", 2) == 0;
+    const bool v90 = std::memcmp(&data[0x1e], "09", 2) == 0;
+    if (!v91 && !v90)
+        return std::nullopt;
+
+    const char* who = v91 ? "LZEXE 0.91" : "LZEXE 0.90";
+    const size_t stub = image + static_cast<size_t>(cs) * 16;
+    const size_t hdr_size = v91 ? 14 : 18;
+    if (ip < hdr_size || stub + hdr_size > data.size())
+        fail(std::format("{}: decompressor stub is outside the file", who));
+
+    Unpacked u;
+    u.description = who;
+    u.ip = rd16(data, stub);
+    u.cs = rd16(data, stub + 2);
+    u.sp = rd16(data, stub + 4);
+    u.ss = rd16(data, stub + 6);
+    const size_t compressed = static_cast<size_t>(rd16(data, stub + 8)) * 16;
+    const size_t stub_size = rd16(data, stub + 12);
+    if (compressed == 0 || image + compressed > data.size())
+        fail(std::format("{}: compressed size in the stub header is implausible", who));
+
+    u.image = lzexe_decompress(data, image, std::min(data.size(), image + compressed + 16));
+
+    // Compressed relocation table, right after the decompressor code.
+    size_t pos = stub + (v91 ? 344 : 413);
+    const size_t reloc_end = std::min(data.size(), stub + stub_size);
+    if (pos >= reloc_end)
+        fail(std::format("{}: relocation table is outside the file", who));
+
+    if (v91) {
+        // Distances from the previous fixup; 0 + word is a long distance,
+        // 0 + 0 steps the segment by 0xfff paragraphs, 0 + 1 ends the table.
+        uint64_t cur = 0;
+        for (;;) {
+            if (pos >= reloc_end)
+                fail("LZEXE 0.91: relocation table is truncated");
+            const uint8_t b = data[pos++];
+            if (b) {
+                cur += b;
+                u.reloc.insert(cur);
+                continue;
+            }
+            const uint16_t w = rd16(data, pos);
+            pos += 2;
+            if (w == 1)
+                break;
+            if (w == 0) {
+                cur += 0xfff0;
+                continue;
+            }
+            cur += w;
+            u.reloc.insert(cur);
+        }
+    } else {
+        // EXEPACK-style groups: count, segment, then that many offsets.
+        for (;;) {
+            const uint16_t count = rd16(data, pos);
+            pos += 2;
+            if (count == 0)
+                break;
+            const uint16_t segment = rd16(data, pos);
+            pos += 2;
+            for (uint16_t i = 0; i < count; ++i) {
+                const uint16_t offset = rd16(data, pos);
+                pos += 2;
+                u.reloc.insert(static_cast<uint64_t>(segment) * 16 + offset);
+            }
+            if (pos > reloc_end + 2)
+                fail("LZEXE 0.90: relocation table is truncated");
+        }
+    }
+
+    check_relocs(u, who);
+    return u;
+}
+
+// --------------------------------------------------------------- PKLITE ---
+
+// Prefix codebooks. Each entry is the codeword (first bit read is the most
+// significant digit shown) and the value it decodes to; -1 is "special".
+struct Code {
+    const char* bits;
+    int value;
+};
+
+constexpr Code pklite_lengths_small[] = {
+    {"010", 2}, {"00", 3}, {"100", 4}, {"101", 5}, {"1100", 6},
+    {"1101", 7}, {"1110", 8}, {"1111", 9}, {"011", -1},
+};
+
+constexpr Code pklite_lengths_large[] = {
+    {"10", 2}, {"11", 3}, {"000", 4}, {"0010", 5}, {"0011", 6},
+    {"0100", 7}, {"01010", 8}, {"01011", 9}, {"01100", 10},
+    {"011010", 11}, {"011011", 12}, {"0111010", 13}, {"0111011", 14},
+    {"0111100", 15}, {"01111010", 16}, {"01111011", 17},
+    {"01111100", 18}, {"011111010", 19}, {"011111011", 20},
+    {"011111100", 21}, {"011111101", 22}, {"011111110", 23},
+    {"011111111", 24}, {"011100", -1},
+};
+
+constexpr Code pklite_offsets[] = {
+    {"1", 0}, {"0000", 1}, {"0001", 2}, {"00100", 3}, {"00101", 4},
+    {"00110", 5}, {"00111", 6}, {"010000", 7}, {"010001", 8},
+    {"010010", 9}, {"010011", 10}, {"010100", 11}, {"010101", 12},
+    {"010110", 13}, {"0101110", 14}, {"0101111", 15}, {"0110000", 16},
+    {"0110001", 17}, {"0110010", 18}, {"0110011", 19}, {"0110100", 20},
+    {"0110101", 21}, {"0110110", 22}, {"0110111", 23}, {"0111000", 24},
+    {"0111001", 25}, {"0111010", 26}, {"0111011", 27}, {"0111100", 28},
+    {"0111101", 29}, {"0111110", 30}, {"0111111", 31},
+};
+
+template <size_t N>
+int decode(Bit_reader& in, const Code (&table)[N])
+{
+    char bits[16];
+    size_t n = 0;
+    for (;;) {
+        if (n >= sizeof(bits) - 1)
+            fail("PKLITE: invalid Huffman code in compressed stream");
+        bits[n++] = static_cast<char>('0' + in.bit());
+        bits[n] = '\0';
+        for (const Code& c : table)
+            if (std::strcmp(bits, c.bits) == 0)
+                return c.value;
+    }
+}
+
+std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t image,
+                                   uint16_t header_paragraphs)
+{
+    if (data.size() < 0x24)
+        return std::nullopt;
+    // Version descriptor at 0x1c, copyright string at 0x1e.
+    const unsigned minor = data[0x1c];
+    const unsigned major = data[0x1d] & 0x0f;
+    const bool extra = (data[0x1d] & 0x10) != 0;
+    const bool large = (data[0x1d] & 0x20) != 0;
+    const bool copyright =
+        std::memcmp(&data[0x1e], "PKLITE", 6) == 0 ||
+        std::memcmp(&data[0x1e], "PKlite", 6) == 0;
+    if (!copyright || (major != 1 && major != 2))
+        return std::nullopt;
+
+    const std::string version = std::format("PKLITE {}.{:02}", major, minor);
+    if (major == 1 && (minor == 10 || minor == 20))
+        fail(version + ": this variant (PKWARE-internal 1.10/1.20) uses different "
+                       "codebooks and is not supported");
+
+    // The compressed data follows the decompressor's lookup tables, whose
+    // tail is a distinctive byte sequence; search for it near the entry
+    // point. With "extra" compression in v1.14+ the tables are scrambled,
+    // so fall back to the paragraph count the stub itself uses.
+    static constexpr uint8_t signature[] = {
+        0x01, 0x02, 0x00, 0x00, 0x03, 0x04, 0x05, 0x06, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+    };
+    size_t start = 0;
+    const size_t search_from = std::min(data.size(), image + 336);
+    const size_t search_to = std::min(data.size(), image + 850);
+    for (size_t i = search_from; i + sizeof(signature) <= search_to; ++i) {
+        if (std::memcmp(&data[i], signature, sizeof(signature)) == 0) {
+            start = (i + 23 + 15) & ~size_t{15};
+            break;
+        }
+    }
+    if (start == 0) {
+        if (image + 0x4f > data.size())
+            fail(version + ": decompressor stub is truncated");
+        const long paras = static_cast<long>(header_paragraphs) + data[image + 0x4e] - 0x10;
+        if (paras <= 0)
+            fail(version + ": cannot locate the compressed data");
+        start = static_cast<size_t>(paras) * 16;
+    }
+    if (start <= image || start >= data.size())
+        fail(version + ": compressed data is outside the file");
+
+    Bit_reader in{data, start, data.size()};
+    Unpacked u;
+    u.description = version + (extra ? ", extra" : "") + (large ? ", large" : ", small");
+
+    for (;;) {
+        if (!in.bit()) { // 0: literal byte
+            uint8_t b = in.byte();
+            if (extra)
+                b ^= static_cast<uint8_t>(in.bits); // bits left in tag word
+            if (u.image.size() >= max_image)
+                fail(version + ": decompressed image is implausibly large");
+            u.image.push_back(b);
+            continue;
+        }
+        const int code = large ? decode(in, pklite_lengths_large)
+                               : decode(in, pklite_lengths_small);
+        size_t length;
+        if (code >= 0) {
+            length = static_cast<size_t>(code);
+        } else { // special length
+            const uint8_t b = in.byte();
+            if (b == 0xff)
+                break; // end of stream
+            if (b == 0xfe && large)
+                continue; // segment-normalisation marker
+            if (b > 252)
+                fail(version + ": uncompressed-region feature is not supported");
+            length = static_cast<size_t>(b) + (large ? 25 : 10);
+        }
+        const size_t high = (length == 2) ? 0 : static_cast<size_t>(decode(in, pklite_offsets));
+        const size_t offset = (high << 8) | in.byte();
+        copy_match(u.image, offset, length, version.c_str());
+    }
+
+    // Compressed relocation table, then an 8-byte footer with the original
+    // SS:SP and CS:IP.
+    size_t pos = in.pos;
+    if (extra) {
+        uint32_t segment = 0;
+        for (;;) {
+            const uint16_t count = rd16(data, pos);
+            pos += 2;
+            if (count == 0xffff)
+                break;
+            for (uint16_t i = 0; i < count; ++i) {
+                const uint16_t offset = rd16(data, pos);
+                pos += 2;
+                u.reloc.insert(static_cast<uint64_t>(segment) * 16 + offset);
+            }
+            segment += 0xfff;
+        }
+    } else {
+        for (;;) {
+            if (pos >= data.size())
+                fail(version + ": relocation table is truncated");
+            const uint8_t count = data[pos++];
+            if (count == 0)
+                break;
+            const uint16_t segment = rd16(data, pos);
+            pos += 2;
+            for (uint8_t i = 0; i < count; ++i) {
+                const uint16_t offset = rd16(data, pos);
+                pos += 2;
+                u.reloc.insert(static_cast<uint64_t>(segment) * 16 + offset);
+            }
+        }
+    }
+    u.ss = rd16(data, pos);
+    u.sp = rd16(data, pos + 2);
+    u.cs = rd16(data, pos + 4);
+    u.ip = rd16(data, pos + 6);
+
+    check_relocs(u, version.c_str());
+    return u;
+}
+
+} // namespace
+
+std::optional<Unpacked> try_unpack(const std::vector<uint8_t>& data)
+{
+    if (data.size() < 0x20 || data[0] != 'M' || data[1] != 'Z')
+        return std::nullopt;
+    const uint16_t header_paragraphs = rd16(data, 8);
+    const uint16_t ss = rd16(data, 0x0e);
+    const uint16_t ip = rd16(data, 0x14);
+    const uint16_t cs = rd16(data, 0x16);
+    (void)ss;
+    const size_t image = static_cast<size_t>(header_paragraphs) * 16;
+    if (image >= data.size())
+        return std::nullopt;
+
+    if (auto u = try_lzexe(data, image, cs, ip))
+        return u;
+    return try_pklite(data, image, header_paragraphs);
+}

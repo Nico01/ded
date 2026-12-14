@@ -9,7 +9,12 @@ Options::Options(int argc, char *argv[])
 {
     int c;
 
-    while ((c = getopt(argc, argv, "Hmhrve:s:f:")) != -1) {
+    static const option long_options[] = {
+        {"no-unpack", no_argument, nullptr, 'U'},
+        {nullptr, 0, nullptr, 0},
+    };
+
+    while ((c = getopt_long(argc, argv, "Hmhrve:s:f:U", long_options, nullptr)) != -1) {
         switch (c) {
         case 'H':
             usage(argv[0]);
@@ -38,6 +43,9 @@ Options::Options(int argc, char *argv[])
         case 'f':
             filename = optarg;
             break;
+        case 'U':
+            no_unpack = true;
+            break;
         default:
             usage(argv[0]);
         }
@@ -55,7 +63,9 @@ Options::Options(int argc, char *argv[])
         "\n\t-v    verbose mode: if -r display the list of addresses found\n"
         "\n\t-e    specifies an entry point (offset in the file, hex)\n\n"
         "\n\t-s    specifies instructions syntax (att, intel, masm) - default is 'intel'\n\n"
-        "\n\t-f    input file\n\n"
+        "\n\t-f    input file\n"
+        "\t-U, --no-unpack\n"
+        "\t      do not decompress LZEXE/PKLITE-packed executables\n\n"
         "\n\tNote:"
         "\n\tif no flags are given the input file is treated as a headerless 16 bits\n"
         "\texecutable (.COM) and the linear sweep algorithm is used.\n\n",

@@ -33,6 +33,11 @@ public:
     // here holds a segment; the word before it, if any, is its offset.
     std::set<uint64_t> reloc;
 
+    // Set when the file was packed (LZEXE/PKLITE) and has been decompressed:
+    // `data` then holds the decompressed load image, not the file contents.
+    std::string packed;
+    size_t packed_size = 0; // size of the packed file, when packed
+
     explicit Binary(const Options& o);
 
     [[nodiscard]] size_t fsize() const noexcept { return data.size(); }

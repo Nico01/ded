@@ -103,7 +103,8 @@ void check_relocs(const Unpacked& u, const char* who)
 
 // ---------------------------------------------------------------- LZEXE ---
 
-std::vector<uint8_t> lzexe_decompress(const std::vector<uint8_t>& data, size_t start, size_t end)
+std::vector<uint8_t> lzexe_decompress(const std::vector<uint8_t>& data, size_t start, size_t end,
+                                      size_t* stream_end = nullptr)
 {
     Bit_reader in{data, start, end};
     std::vector<uint8_t> out;
@@ -136,21 +137,93 @@ std::vector<uint8_t> lzexe_decompress(const std::vector<uint8_t>& data, size_t s
             continue; // segment-normalisation marker, nothing to do here
         copy_match(out, offset, static_cast<size_t>(b) + 1, "LZEXE");
     }
+    if (stream_end)
+        *stream_end = in.pos;
     return out;
 }
+
+// First and last 32 bytes of the fixed decompressor code of each LZEXE
+// version (the code between the private stub header and the relocation
+// table is byte-identical in every genuine sample). Used only to detect
+// files whose "LZ09"/"LZ91" signature at 0x1c has been scrubbed, which
+// does happen in the wild; see the structural checks in try_lzexe below.
+constexpr uint8_t lzexe_stub91_head[] = {
+    0x06, 0x0e, 0x1f, 0x8b, 0x0e, 0x0c, 0x00, 0x8b, 0xf1, 0x4e, 0x89, 0xf7,
+    0x8c, 0xdb, 0x03, 0x1e, 0x0a, 0x00, 0x8e, 0xc3, 0xfd, 0xf3, 0xa4, 0x53,
+    0xb8, 0x2b, 0x00, 0x50, 0xcb, 0x2e, 0x8b, 0x2e,
+};
+constexpr uint8_t lzexe_stub91_tail[] = {
+    0x8b, 0x3e, 0x04, 0x00, 0x8b, 0x36, 0x06, 0x00, 0x01, 0xc6, 0x01, 0x06,
+    0x02, 0x00, 0x2d, 0x10, 0x00, 0x8e, 0xd8, 0x8e, 0xc0, 0x31, 0xdb, 0xfa,
+    0x8e, 0xd6, 0x8b, 0xe7, 0xfb, 0x2e, 0xff, 0x2f,
+};
+constexpr uint8_t lzexe_stub90_head[] = {
+    0x06, 0x0e, 0x1f, 0x8b, 0x0e, 0x0c, 0x00, 0x8b, 0xf1, 0x4e, 0x89, 0xf7,
+    0x8c, 0xdb, 0x03, 0x1e, 0x0a, 0x00, 0x8e, 0xc3, 0xb4, 0x00, 0x31, 0xed,
+    0xfd, 0xac, 0x01, 0xc5, 0xaa, 0xe2, 0xfa, 0x8b,
+};
+constexpr uint8_t lzexe_stub90_tail[] = {
+    0x02, 0x00, 0x2d, 0x10, 0x00, 0x8e, 0xd8, 0x8e, 0xc0, 0x31, 0xdb, 0xfa,
+    0x8e, 0xd6, 0x8b, 0xe7, 0xfb, 0x2e, 0xff, 0x2f, 0x43, 0x52, 0x43, 0x20,
+    0x45, 0x72, 0x72, 0x6f, 0x72, 0x0d, 0x0a, 0x24,
+};
 
 std::optional<Unpacked> try_lzexe(const std::vector<uint8_t>& data, size_t image,
                                   uint16_t cs, uint16_t ip)
 {
-    if (data.size() < 0x20 || std::memcmp(&data[0x1c], "LZ", 2) != 0)
+    if (data.size() < 0x20)
         return std::nullopt;
-    const bool v91 = std::memcmp(&data[0x1e], "91", 2) == 0;
-    const bool v90 = std::memcmp(&data[0x1e], "09", 2) == 0;
-    if (!v91 && !v90)
-        return std::nullopt;
-
-    const char* who = v91 ? "LZEXE 0.91" : "LZEXE 0.90";
+    bool v91 = std::memcmp(&data[0x1c], "LZ91", 4) == 0;
+    bool v90 = std::memcmp(&data[0x1c], "LZ09", 4) == 0;
     const size_t stub = image + static_cast<size_t>(cs) * 16;
+
+    // Without the signature, accept the file as LZEXE only if it matches
+    // the packer's output layout exactly: a 2-paragraph header with no
+    // relocations of its own, entry at the fixed stub code (matched at
+    // both ends), the compressed module ending exactly where the stub
+    // begins, the initial SS the packer computes from the stub header,
+    // and the declared file size ending exactly at the end of the stub.
+    // The decompression below then has to end exactly at the stub (zero
+    // paragraph padding aside) and the relocation table exactly at the
+    // end of the stub, with entry point and relocations inside the
+    // image. An ordinary executable does not satisfy this; one that
+    // does is an LZEXE file in everything but the signature. Anything
+    // failing a check here is simply not LZEXE and is analysed as-is,
+    // while a file passing them all is treated as LZEXE, so a corrupt
+    // one is reported instead of silently analysing its stub.
+    bool scrubbed = false;
+    if (!v91 && !v90) {
+        if (image != 0x20 || rd16(data, 6) != 0 || rd16(data, 0x10) != 0x80 ||
+            rd16(data, 0x18) != 0x1c || rd16(data, 0x1a) != 0)
+            return std::nullopt;
+        const size_t reloc_offset = ip == 14 ? 344 : ip == 18 ? 413 : 0;
+        if (reloc_offset == 0 || stub + reloc_offset > data.size())
+            return std::nullopt;
+        const uint8_t* head = ip == 14 ? lzexe_stub91_head : lzexe_stub90_head;
+        const uint8_t* tail = ip == 14 ? lzexe_stub91_tail : lzexe_stub90_tail;
+        if (std::memcmp(&data[stub + ip], head, 32) != 0 ||
+            std::memcmp(&data[stub + reloc_offset - 32], tail, 32) != 0)
+            return std::nullopt;
+        const uint16_t compressed_paragraphs = rd16(data, stub + 8);
+        const uint16_t grow = rd16(data, stub + 10);
+        const uint16_t stub_size = rd16(data, stub + 12);
+        const size_t declared = rd16(data, 2) == 0
+            ? static_cast<size_t>(rd16(data, 4)) * 512
+            : static_cast<size_t>(rd16(data, 4) - 1) * 512 + rd16(data, 2);
+        if (compressed_paragraphs != cs || stub_size < reloc_offset ||
+            stub + stub_size > data.size() || declared != stub + stub_size ||
+            rd16(data, 0x0e) != static_cast<uint16_t>(
+                cs + grow + (stub_size + 15) / 16))
+            return std::nullopt;
+        v91 = ip == 14;
+        v90 = !v91;
+        scrubbed = true;
+    }
+
+    const std::string who = (v91 ? "LZEXE 0.91" : "LZEXE 0.90") +
+        std::string{scrubbed
+                        ? " (signature missing, detected from the decompressor stub)"
+                        : ""};
     const size_t hdr_size = v91 ? 14 : 18;
     if (ip < hdr_size || stub + hdr_size > data.size())
         fail(std::format("{}: decompressor stub is outside the file", who));
@@ -166,7 +239,21 @@ std::optional<Unpacked> try_lzexe(const std::vector<uint8_t>& data, size_t image
     if (compressed == 0 || image + compressed > data.size())
         fail(std::format("{}: compressed size in the stub header is implausible", who));
 
-    u.image = lzexe_decompress(data, image, std::min(data.size(), image + compressed + 16));
+    size_t stream_end = 0;
+    u.image = lzexe_decompress(data, image,
+                               scrubbed ? stub
+                                        : std::min(data.size(), image + compressed + 16),
+                               &stream_end);
+    if (scrubbed) {
+        // The stream must terminate in the last paragraph before the
+        // stub, with only the packer's zero padding after it.
+        bool padding = stream_end <= stub && stub - stream_end < 16;
+        for (size_t i = stream_end; padding && i < stub; ++i)
+            padding = data[i] == 0;
+        if (!padding || u.image.empty())
+            fail(std::format("{}: compressed stream does not end at the "
+                             "decompressor stub", who));
+    }
 
     // Compressed relocation table, right after the decompressor code.
     size_t pos = stub + (v91 ? 344 : 413);
@@ -218,8 +305,11 @@ std::optional<Unpacked> try_lzexe(const std::vector<uint8_t>& data, size_t image
             }
         }
     }
+    if (scrubbed && pos != stub + stub_size)
+        fail(std::format("{}: relocation table does not end at the end of "
+                         "the decompressor stub", who));
 
-    check_relocs(u, who);
+    check_relocs(u, who.c_str());
     return u;
 }
 

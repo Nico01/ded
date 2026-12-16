@@ -364,6 +364,63 @@ int decode(Bit_reader& in, const Code (&table)[N])
     }
 }
 
+// The first bytes of the decompressor stub, which starts at the load
+// image, for each PKLITE era (the two wildcard words are sizes that vary
+// per file). Used only to detect files whose copyright string at 0x1e
+// has been scrubbed or changed to hide the packer, which does happen in
+// the wild; see the structural checks in try_pklite below. Patterns from
+// the identification section of the PKLITE page at
+// fileformats.archiveteam.org.
+constexpr int pklite_stub_patterns[][16] = {
+    // 1.00-1.05 (and the PKWARE-internal 1.10)
+    {0xb8, -1, -1, 0xba, -1, -1, 0x8c, 0xdb, 0x03, 0xd8,
+     0x3b, 0x1e, 0x02, 0x00, 0x73, -1},
+    // 1.12-1.13 (and some PKWARE-internal 1.20)
+    {0xb8, -1, -1, 0xba, -1, -1, 0x05, 0x00, 0x00, 0x3b,
+     0x06, 0x02, 0x00, 0x73, -1, -1},
+    // 1.14-1.15 (and some PKWARE-internal 1.20)
+    {0xb8, -1, -1, 0xba, -1, -1, 0x05, 0x00, 0x00, 0x3b,
+     0x06, 0x02, 0x00, 0x72, -1, -1},
+    // 1.50-2.01
+    {0x50, 0xb8, -1, -1, 0xba, -1, -1, 0x05, 0x00, 0x00,
+     0x3b, 0x06, 0x02, 0x00, 0x72, -1},
+};
+
+// Index into pklite_stub_patterns, or -1 if the stub does not match.
+int pklite_stub_era(const std::vector<uint8_t>& data, size_t image)
+{
+    for (size_t era = 0; era < std::size(pklite_stub_patterns); ++era) {
+        bool match = image + 16 <= data.size();
+        for (size_t i = 0; match && i < 16; ++i) {
+            const int want = pklite_stub_patterns[era][i];
+            match = want < 0 || data[image + i] == want;
+        }
+        if (match)
+            return static_cast<int>(era);
+    }
+    return -1;
+}
+
+// Whether a version descriptor is consistent with a stub era, so that it
+// can be trusted when the copyright string is missing. A descriptor that
+// is absent, scrubbed or inconsistent is not trusted: the extra/large
+// combination is then inferred from the unique exact decoding instead,
+// and the version is reported as unknown rather than invented.
+bool pklite_descriptor_consistent(unsigned major, unsigned minor, int era)
+{
+    switch (era) {
+    case 0:
+        return major == 1 && (minor <= 5 || minor == 10);
+    case 1:
+        return major == 1 && (minor == 12 || minor == 13 || minor == 20);
+    case 2:
+        return major == 1 && (minor == 14 || minor == 15 || minor == 20);
+    default:
+        return (major == 1 && minor == 50) ||
+               (major == 2 && (minor == 0 || minor == 1));
+    }
+}
+
 std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t image,
                                    uint16_t header_paragraphs)
 {
@@ -372,18 +429,50 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
     // Version descriptor at 0x1c, copyright string at 0x1e.
     const unsigned minor = data[0x1c];
     const unsigned major = data[0x1d] & 0x0f;
-    const bool extra = (data[0x1d] & 0x10) != 0;
-    const bool large = (data[0x1d] & 0x20) != 0;
     const bool copyright =
         std::memcmp(&data[0x1e], "PKLITE", 6) == 0 ||
         std::memcmp(&data[0x1e], "PKlite", 6) == 0;
-    if (!copyright || (major != 1 && major != 2))
-        return std::nullopt;
 
-    const std::string version = std::format("PKLITE {}.{:02}", major, minor);
-    if (major == 1 && (minor == 10 || minor == 20))
-        fail(version + ": this variant (PKWARE-internal 1.10/1.20) uses different "
-                       "codebooks and is not supported");
+    // Without the copyright string, accept the file as PKLITE only if it
+    // matches the packer's output layout exactly: the fixed entry point
+    // fff0:0100, at most one relocation of its own, and a decompressor
+    // stub of one of the known eras at the start of the load image. The
+    // decoding below then has to end exactly at the end of the file
+    // (stream, relocation table and 8-byte footer), with entry point
+    // and relocations inside the image, and be the only candidate that
+    // does. An ordinary executable does not satisfy this; one that does
+    // is a PKLITE file in everything but the copyright string (and
+    // possibly the version descriptor, which is trusted only if it is
+    // consistent with the stub era). Anything failing the layout checks
+    // here is simply not PKLITE and is analysed as-is, while a file
+    // passing them is treated as PKLITE, so a corrupt or unsupported
+    // one is reported instead of silently analysing its stub.
+    bool scrubbed = false;
+    bool descriptor_known = copyright && (major == 1 || major == 2);
+    if (!copyright) {
+        const int era = pklite_stub_era(data, image);
+        if (rd16(data, 6) > 1 || rd16(data, 0x14) != 0x100 ||
+            rd16(data, 0x16) != 0xfff0 || era < 0)
+            return std::nullopt;
+        scrubbed = true;
+        descriptor_known = (data[0x1d] & 0xc0) == 0 &&
+                           pklite_descriptor_consistent(major, minor, era);
+    } else if (!descriptor_known) {
+        return std::nullopt;
+    }
+
+    const std::string version = descriptor_known
+        ? std::format("PKLITE {}.{:02}", major, minor)
+        : "PKLITE";
+    const std::string who = version +
+        (scrubbed ? (descriptor_known
+                         ? " (copyright missing, detected from the decompressor stub)"
+                         : " (copyright and version descriptor missing, "
+                           "detected from the decompressor stub)")
+                  : "");
+    if (descriptor_known && major == 1 && (minor == 10 || minor == 20))
+        fail(who + ": this variant (PKWARE-internal 1.10/1.20) uses different "
+                   "codebooks and is not supported");
 
     // The compressed data follows the decompressor's lookup tables, whose
     // tail is a distinctive byte sequence; search for it near the entry
@@ -405,15 +494,26 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
     // PKLITE 1.15 with "extra" compression scrambles the stub tables, so
     // the signature above is not present and the paragraph count at
     // image+0x4e (the documented fallback) points into scrambled data.
-    // In that case the compressed data is located by trial: every
-    // paragraph-aligned offset in the stub area is decoded, and a
-    // candidate is accepted only if the stream, the relocation table
-    // and the 8-byte footer together end exactly at the end of the
-    // file, with entry point and relocations inside the image.
-    auto decode_at = [&](size_t start, bool require_eof) -> Unpacked {
+    // In that case (and when the copyright string is missing and the
+    // version descriptor cannot be trusted) the compressed data is
+    // located by trial below: every paragraph-aligned offset in the
+    // stub area is decoded, and a candidate is accepted only if the
+    // stream, the relocation table and the 8-byte footer together end
+    // exactly at the end of the file, with entry point and relocations
+    // inside the image.
+    auto decode_at = [&](size_t start, bool require_eof, bool extra,
+                         bool large) -> Unpacked {
         Bit_reader in{data, start, data.size()};
         Unpacked u;
-        u.description = version + (extra ? ", extra" : "") + (large ? ", large" : ", small");
+        u.description = version + (extra ? ", extra" : "") +
+                        (large ? ", large" : ", small") +
+                        (scrubbed ? (descriptor_known
+                                         ? " (copyright missing, detected from "
+                                           "the decompressor stub)"
+                                         : " (copyright and version descriptor "
+                                           "missing, detected from the "
+                                           "decompressor stub)")
+                                  : "");
 
         for (;;) {
             if (!in.bit()) { // 0: literal byte
@@ -421,7 +521,7 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
                 if (extra)
                     b ^= static_cast<uint8_t>(in.bits); // bits left in tag word
                 if (u.image.size() >= max_image)
-                    fail(version + ": decompressed image is implausibly large");
+                    fail(who + ": decompressed image is implausibly large");
                 u.image.push_back(b);
                 continue;
             }
@@ -437,12 +537,12 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
                 if (b == 0xfe && large)
                     continue; // segment-normalisation marker
                 if (b > 252)
-                    fail(version + ": uncompressed-region feature is not supported");
+                    fail(who + ": uncompressed-region feature is not supported");
                 length = static_cast<size_t>(b) + (large ? 25 : 10);
             }
             const size_t high = (length == 2) ? 0 : static_cast<size_t>(decode(in, pklite_offsets));
             const size_t offset = (high << 8) | in.byte();
-            copy_match(u.image, offset, length, version.c_str());
+            copy_match(u.image, offset, length, who.c_str());
         }
 
         // Compressed relocation table, then an 8-byte footer with the original
@@ -465,7 +565,7 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
         } else {
             for (;;) {
                 if (pos >= data.size())
-                    fail(version + ": relocation table is truncated");
+                    fail(who + ": relocation table is truncated");
                 const uint8_t count = data[pos++];
                 if (count == 0)
                     break;
@@ -483,42 +583,81 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
         u.cs = rd16(data, pos + 4);
         u.ip = rd16(data, pos + 6);
         if (require_eof && pos + 8 != data.size())
-            fail(version + ": trailing data after the PKLITE footer");
-        check_relocs(u, version.c_str());
+            fail(who + ": trailing data after the PKLITE footer");
+        check_relocs(u, who.c_str());
         return u;
     };
 
-    if (start != 0)
-        return decode_at(start, false);
+    const bool extra = (data[0x1d] & 0x10) != 0;
+    const bool large = (data[0x1d] & 0x20) != 0;
+    if (start != 0 && !scrubbed)
+        return decode_at(start, false, extra, large);
+    if (start != 0 && descriptor_known) {
+        // Copyright missing but descriptor and table signature present:
+        // decode the one candidate, but only accept it if it ends
+        // exactly at the end of the file.
+        Unpacked u = decode_at(start, true, extra, large);
+        if (u.image.empty())
+            fail(who + ": decompressed image is empty");
+        return u;
+    }
 
+    // Trial decoding: the table signature is absent (scrambled tables),
+    // or the version descriptor is missing or untrusted, so the
+    // extra/large combination is unknown and all four are tried. A
+    // candidate is accepted only if it ends exactly at the end of the
+    // file, and only if it is the single distinct result.
     std::vector<Unpacked> found;
-    auto try_candidate = [&](size_t candidate) {
-        if (candidate <= image || candidate >= data.size())
+    auto try_candidate = [&](size_t candidate, bool cand_extra, bool cand_large) {
+        if (candidate <= image || candidate >= data.size() || found.size() > 1)
             return;
         try {
-            Unpacked u = decode_at(candidate, true);
+            Unpacked u = decode_at(candidate, true, cand_extra, cand_large);
+            if (u.image.empty())
+                return;
             for (const Unpacked& other : found)
-                if (other.image == u.image && other.reloc == u.reloc &&
-                    other.cs == u.cs && other.ip == u.ip)
+                if (other.description == u.description &&
+                    other.image == u.image && other.reloc == u.reloc &&
+                    other.cs == u.cs && other.ip == u.ip &&
+                    other.ss == u.ss && other.sp == u.sp)
                     return;
             found.push_back(std::move(u));
         } catch (const std::runtime_error&) {
-            // Not the start of the compressed data; keep looking.
+            // Not a valid decoding; keep looking.
         }
     };
+    std::vector<size_t> candidates;
+    if (start != 0)
+        candidates.push_back(start);
     if (image + 0x4f <= data.size()) {
         const long paras = static_cast<long>(header_paragraphs) + data[image + 0x4e] - 0x10;
         if (paras > 0)
-            try_candidate(static_cast<size_t>(paras) * 16);
+            candidates.push_back(static_cast<size_t>(paras) * 16);
     }
     for (size_t candidate = image + 256;
          candidate < data.size() && candidate <= image + 1024; candidate += 16)
-        try_candidate(candidate);
+        candidates.push_back(candidate);
+    for (const size_t candidate : candidates) {
+        if (descriptor_known) {
+            try_candidate(candidate, extra, large);
+        } else {
+            for (const bool cand_extra : {false, true})
+                for (const bool cand_large : {false, true})
+                    try_candidate(candidate, cand_extra, cand_large);
+        }
+        if (found.size() > 1)
+            break;
+    }
     if (found.size() == 1)
         return found.front();
     if (found.size() > 1)
-        fail(version + ": compressed data location is ambiguous");
-    fail(version + ": cannot locate the compressed data");
+        fail(who + (descriptor_known
+                        ? ": compressed data location is ambiguous"
+                        : ": decompression is ambiguous"));
+    if (scrubbed)
+        fail(who + ": cannot decode the compressed data (unsupported "
+                   "variant, overlay or corrupt file)");
+    fail(who + ": cannot locate the compressed data");
 }
 
 } // namespace

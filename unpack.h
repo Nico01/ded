@@ -9,14 +9,18 @@
 // Decompression of executables packed with LZEXE (0.90/0.91, including
 // files whose signature has been scrubbed, detected structurally and
 // reported as such) or PKLITE (1.00-2.01, small/large mode, with or
-// without "extra" compression).
+// without "extra" compression, including files whose copyright string
+// and possibly version descriptor have been scrubbed, likewise detected
+// structurally and reported as such).
 // Implemented from the published format descriptions:
 //   - LZEXE: the compressed-data format documented in the LZEXE manual
 //     (pushbx.org/ecm/doc/lzexe.htm, section 8.2) and the stub/relocation
 //     layout described at cosmodoc.org/topics/lzexe.
 //   - PKLITE: J. Summers' "Notes on PKLITE format" (entropymine.wordpress.com,
 //     parts 1-3 and 5), the ModdingWiki PKLite page and the OpenTESArena
-//     PKLITE 1.12 specification (codebooks and stream layout).
+//     PKLITE 1.12 specification (codebooks and stream layout); the stub
+//     patterns used to detect copyright-scrubbed files are from the
+//     identification section of fileformats.archiveteam.org/wiki/PKLITE.
 // No code was taken from other unpackers.
 
 struct Unpacked {

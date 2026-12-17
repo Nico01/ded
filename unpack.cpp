@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstring>
 #include <format>
 #include <stdexcept>
@@ -99,6 +100,23 @@ void check_relocs(const Unpacked& u, const char* who)
     if (entry >= u.image.size() && !u.image.empty())
         fail(std::format("{}: original entry point {:04x}:{:04x} is outside the "
                          "decompressed image", who, u.cs, u.ip));
+}
+
+// Bytes past the end of the packed structure are an overlay: data the
+// packed program (typically an installer) reads from its own file, which
+// decompression does not touch. Neither packer emits trailing padding:
+// in every genuine sample the packed structure ends exactly at the size
+// declared in the MZ header, and at the end of the file when there is
+// no overlay. Any byte past that point, zero or not, is therefore
+// reported rather than silently dropped. `packed_end` is one past the
+// last packed byte.
+std::string overlay_note(size_t packed_end, size_t file_size)
+{
+    if (packed_end >= file_size)
+        return {};
+    const size_t overlay = file_size - packed_end;
+    return std::format(", {} overlay byte{} not analysed", overlay,
+                       overlay == 1 ? "" : "s");
 }
 
 // ---------------------------------------------------------------- LZEXE ---
@@ -310,6 +328,14 @@ std::optional<Unpacked> try_lzexe(const std::vector<uint8_t>& data, size_t image
                          "the decompressor stub", who));
 
     check_relocs(u, who.c_str());
+    // The packed file ends at the end of the stub (the relocation table
+    // ends there too in genuine files; take the later of the two so a
+    // stub_size understating the table cannot turn its tail into a
+    // phantom overlay). Anything past it is an overlay. This also
+    // covers the signature-less path above, whose checks already pin
+    // the declared MZ size to the end of the stub while allowing the
+    // file itself to be longer.
+    u.description += overlay_note(std::max(stub + stub_size, pos), data.size());
     return u;
 }
 
@@ -437,10 +463,12 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
     // matches the packer's output layout exactly: the fixed entry point
     // fff0:0100, at most one relocation of its own, and a decompressor
     // stub of one of the known eras at the start of the load image. The
-    // decoding below then has to end exactly at the end of the file
-    // (stream, relocation table and 8-byte footer), with entry point
-    // and relocations inside the image, and be the only candidate that
-    // does. An ordinary executable does not satisfy this; one that does
+    // decoding below then has to end exactly at the end of the packed
+    // structure (stream, relocation table and 8-byte footer), with
+    // entry point and relocations inside the image, and be the only
+    // candidate that does; bytes past the footer are an overlay (see
+    // overlay_note), accepted under the exactness rules at decode_at
+    // below. An ordinary executable does not satisfy this; one that does
     // is a PKLITE file in everything but the copyright string (and
     // possibly the version descriptor, which is trusted only if it is
     // consistent with the stub era). Anything failing the layout checks
@@ -499,9 +527,24 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
     // located by trial below: every paragraph-aligned offset in the
     // stub area is decoded, and a candidate is accepted only if the
     // stream, the relocation table and the 8-byte footer together end
-    // exactly at the end of the file, with entry point and relocations
-    // inside the image.
-    auto decode_at = [&](size_t start, bool require_eof, bool extra,
+    // exactly at the end of the packed file, with entry point and
+    // relocations inside the image.
+    //
+    // The packed file normally ends at the end of the file, but an
+    // overlay may follow the footer. Where the candidate is uniquely
+    // determined (signature and descriptor present, scrubbed or not)
+    // the overlay is simply whatever follows the footer. Where the
+    // candidate is found by trial, the exact end is the discriminator
+    // between offsets and extra/large combinations, so it is kept
+    // exact: the footer must end at the end of the file or at the size
+    // declared in the MZ header, which is where an overlay appended
+    // without rewriting the header begins. A trial-decoded file whose
+    // header was rewritten to include its overlay therefore still
+    // fails to decode, as before.
+    const size_t declared_size = rd16(data, 2) == 0
+        ? static_cast<size_t>(rd16(data, 4)) * 512
+        : static_cast<size_t>(rd16(data, 4) - 1) * 512 + rd16(data, 2);
+    auto decode_at = [&](size_t start, bool require_exact_end, bool extra,
                          bool large) -> Unpacked {
         Bit_reader in{data, start, data.size()};
         Unpacked u;
@@ -582,9 +625,11 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
         u.sp = rd16(data, pos + 2);
         u.cs = rd16(data, pos + 4);
         u.ip = rd16(data, pos + 6);
-        if (require_eof && pos + 8 != data.size())
+        if (require_exact_end && pos + 8 != data.size() &&
+            pos + 8 != declared_size)
             fail(who + ": trailing data after the PKLITE footer");
         check_relocs(u, who.c_str());
+        u.description += overlay_note(pos + 8, data.size());
         return u;
     };
 
@@ -594,9 +639,14 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
         return decode_at(start, false, extra, large);
     if (start != 0 && descriptor_known) {
         // Copyright missing but descriptor and table signature present:
-        // decode the one candidate, but only accept it if it ends
-        // exactly at the end of the file.
-        Unpacked u = decode_at(start, true, extra, large);
+        // the candidate is uniquely determined, so decode it and report
+        // any bytes past the footer as an overlay, as in the signed
+        // case above. The structural checks so far (stub era, entry
+        // point, descriptor consistent with the era, table signature,
+        // valid stream, entry and relocations inside the image) are
+        // what keep an ordinary executable out; trailing bytes cannot
+        // create any of them.
+        Unpacked u = decode_at(start, false, extra, large);
         if (u.image.empty())
             fail(who + ": decompressed image is empty");
         return u;
@@ -606,7 +656,8 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
     // or the version descriptor is missing or untrusted, so the
     // extra/large combination is unknown and all four are tried. A
     // candidate is accepted only if it ends exactly at the end of the
-    // file, and only if it is the single distinct result.
+    // packed file (see declared_size above), and only if it is the
+    // single distinct result.
     std::vector<Unpacked> found;
     auto try_candidate = [&](size_t candidate, bool cand_extra, bool cand_large) {
         if (candidate <= image || candidate >= data.size() || found.size() > 1)

@@ -11,7 +11,9 @@
 // reported as such) or PKLITE (1.00-2.01, small/large mode, with or
 // without "extra" compression, including files whose copyright string
 // and possibly version descriptor have been scrubbed, likewise detected
-// structurally and reported as such).
+// structurally and reported as such). Bytes past the end of the packed
+// structure (an overlay) are not analysed and are reported in the
+// description, with their size.
 // Implemented from the published format descriptions:
 //   - LZEXE: the compressed-data format documented in the LZEXE manual
 //     (pushbx.org/ecm/doc/lzexe.htm, section 8.2) and the stub/relocation

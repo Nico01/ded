@@ -308,6 +308,33 @@ constexpr Signature signatures[] = {
     {"Microsoft C (.COM)", "microsoft-com",
      "mov ah,0x30;int 0x21;cmp al,0x2;jae imm;ret;mov di,ds",
      "dcc checkStartup"},
+    // The older Microsoft CRT (1986 C library banner) that the C 5
+    // startup replaced: the DOS-version failure path is longer, it
+    // fetches an error message through a helper (argument 4) and
+    // prints it before int 20h, where C 5 exits at once. The helper
+    // calls are far or near with the code model, so both forms occur;
+    // everything else, including the stack setup and the memory-size
+    // failure path after sti, is the same sequence C 5 kept. Genuine
+    // samples: LIFE.EXE (small model, the prebuilt sample in the
+    // Microsoft C 5 distribution, built with the older library) and
+    // TPTOUR.EXE (large model, EXEPACK-packed, shipped with Turbo
+    // Pascal 6 but a Microsoft C program). Both carry the 1986
+    // banner below, which is what pins the language to C; the entry
+    // pattern alone is the shared Microsoft CRT shape.
+    {"Microsoft C pre-5.0 (or other MS language)", "microsoft4",
+     "mov ah,0x30;int 0x21;cmp al,0x2;jae imm;mov ax,0x4;push ax;"
+     "lcall imm,imm;xchg ax,dx;mov ah,0x9;int 0x21;int 0x20;mov di,imm;"
+     "mov si,[0x2];sub si,di;cmp si,0x1000;jb imm;mov si,0x1000;cli;"
+     "mov ss,di;add sp,imm;sti;jae imm;xor ax,ax;push ax;lcall imm,imm;"
+     "mov ax,0x4cff;int 0x21",
+     "TPTOUR.EXE (Turbo Pascal 6 distribution, EXEPACK-packed)"},
+    {"Microsoft C pre-5.0 (or other MS language)", "microsoft4",
+     "mov ah,0x30;int 0x21;cmp al,0x2;jae imm;mov ax,0x4;push ax;"
+     "call imm;xchg ax,dx;mov ah,0x9;int 0x21;int 0x20;mov di,imm;"
+     "mov si,[0x2];sub si,di;cmp si,0x1000;jb imm;mov si,0x1000;cli;"
+     "mov ss,di;add sp,imm;sti;jae imm;xor ax,ax;push ax;call imm;"
+     "mov ax,0x4cff;int 0x21",
+     "LIFE.EXE (Microsoft C 5 distribution sample, older library)"},
     // QuickBASIC uses the same CRT entry, then zeroes its data area.
     {"Microsoft QuickBASIC 4.x / BASIC PDS", "quickbasic",
      "mov ah,0x30;int 0x21;cmp al,0x2;jae imm;int 0x20;mov di,imm;"
@@ -414,6 +441,9 @@ constexpr Banner banners[] = {
     {"Borland C++ - Copyright 1994", "borland", "Borland C++ 4.x"},
     {"Borland C++ - Copyright 1995", "borland", "Borland C++ 4.5/5.x"},
     {"Borland C++ - Copyright 1996", "borland", "Borland C++ 5.x"},
+    // The pre-5.0 library banner names the language and the year but
+    // no version, so neither does the refined name.
+    {"C Library - (C)Copyright Microsoft Corp 1986", "microsoft4", "Microsoft C (1986 C library)"},
     {"MS Run-Time Library - Copyright (c) 1987", "microsoft", "Microsoft C 5.0 / QuickC 1.x"},
     {"MS Run-Time Library - Copyright (c) 1988", "microsoft", "Microsoft C 5.1"},
     {"MS Run-Time Library - Copyright (c) 1989", "microsoft", "Microsoft C 5.1/6.0, QuickC 2.x"},

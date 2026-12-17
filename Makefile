@@ -4,7 +4,7 @@ LDFLAGS = -lcapstone
 
 all: ded
 
-ded: main.o core.o options.o binary.o analyzer.o disassembler.o utils.o insnfmt.o unpack.o ne.o omf.o
+ded: main.o core.o options.o binary.o analyzer.o disassembler.o utils.o insnfmt.o unpack.o ne.o omf.o compiler.o
 	${CXX} ${CXXFLAGS} $^ -o $@ ${LDFLAGS}
 
 %.o: %.cpp

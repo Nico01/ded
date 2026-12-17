@@ -14,6 +14,16 @@ at the call site, and in a library an external satisfied by another member
 resolves to it. `-h` shows modules, segments, groups, publics and
 externs. `-U` (or an explicit `-e`) analyses the raw records.
 
+The compiler that produced the file is identified from the startup
+code at the entry point (the c0/crt0 sequence every program from that
+compiler starts with), refined by the runtime banner string and, for
+OMF files, by COMENT translator records: a `;Compiler:` line heads the
+listing and `-h` shows the evidence. Borland/Turbo C/C++, Microsoft
+C/QuickC, Watcom, Zortech/Symantec, Turbo/Borland Pascal, QuickBASIC
+and PowerBASIC startups are recognised, with the memory model and a
+`main` label when the startup calls main in the usual way. Nothing is
+reported when no signature matches.
+
 ```
 Usage: ded <option> -f <file>
 Options:

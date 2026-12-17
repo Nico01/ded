@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "compiler.h"
 #include "options.h"
 
 struct Relocation {
@@ -102,6 +103,7 @@ struct OmfInfo {
     // Image offset of an extern fixup location -> external name
     std::map<uint64_t, std::string> import_at;
     std::vector<std::string> warnings;
+    std::vector<std::string> comments; // COMENT translator/model records
     int dgroup_seg = 0; // segment value of DGROUP's first segment, 0 if none
     size_t fixup_count = 0;
     size_t bakpat_count = 0;
@@ -144,6 +146,10 @@ public:
     // holds the load image built from its segments, fixups applied.
     std::optional<OmfInfo> omf;
     size_t omf_file_size = 0; // size of the OMF file, when OMF
+
+    // Compiler that produced the file, when the startup code, runtime
+    // banner or OMF comment records identify it.
+    std::optional<CompilerInfo> compiler;
 
     explicit Binary(const Options& o);
 

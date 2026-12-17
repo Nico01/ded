@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <ranges>
 #include <cctype>
 #include <cstring>
 #include <format>
@@ -315,8 +316,43 @@ struct Loader {
                     corrupt("THEADR inside a module");
                 m.name = c.name();
                 break;
-            case 0x88: // COMENT: translator, library search, weak extern, ...
+            case 0x88: { // COMENT: translator, memory model, library search, ...
+                // Class 0 names the translator (compiler/assembler and
+                // version), class 0x9d the memory model, class 0x9f a
+                // default library. Keep the printable ones: they are
+                // how an object file says what produced it.
+                if (c.left() >= 2) {
+                    c.u8(); // comment type flags
+                    const uint8_t cls = c.u8();
+                    std::vector<uint8_t> raw;
+                    while (!c.done())
+                        raw.push_back(c.u8());
+                    // Microsoft writes a leading NUL before the text
+                    while (!raw.empty() && raw[0] == 0)
+                        raw.erase(raw.begin());
+                    if (const auto nul = std::ranges::find(raw, 0); nul != raw.end())
+                        raw.erase(nul, raw.end());
+                    // Some producers (NASM) length-prefix the text
+                    if (raw.size() > 1 && raw[0] == raw.size() - 1)
+                        raw.erase(raw.begin());
+                    std::string text;
+                    for (const uint8_t ch : raw)
+                        text += (ch >= 0x20 && ch < 0x7f) ? static_cast<char>(ch) : '?';
+                    while (!text.empty() && text.back() == ' ')
+                        text.pop_back();
+                    const char *kind = cls == 0x00 ? "translator"
+                                       : cls == 0x9d ? "memory model"
+                                       : cls == 0x9f ? "default library"
+                                       : cls == 0xdb ? "compiler"
+                                       : cls == 0x9b ? "processor/model"
+                                                     : nullptr;
+                    if (kind && !text.empty() &&
+                        !std::ranges::contains(info.comments,
+                                               std::format("{}: {}", kind, text)))
+                        info.comments.push_back(std::format("{}: {}", kind, text));
+                }
                 break;
+            }
             case 0x8a: case 0x8b: { // MODEND
                 const uint8_t mod_type = c.u8();
                 if (mod_type & 0x40) { // start address follows

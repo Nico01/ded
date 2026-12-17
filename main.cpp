@@ -90,6 +90,9 @@ int main(int argc, char *argv[])
                 "({} bytes, entry {:04x}:{:04x}), not the packed file\n\n",
                 bin.packed, bin.fsize(), bin.entry_seg, bin.entry_off);
 
+        if (bin.compiler)
+            err(";Compiler: {} ({})\n\n", bin.compiler->name, bin.compiler->evidence);
+
         disasm(opts, bin);
     } catch (const std::runtime_error& e) {
         err("{}\n", e.what());

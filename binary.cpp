@@ -5,6 +5,7 @@
 #include <type_traits>
 
 #include "binary.h"
+#include "compiler.h"
 #include "ne.h"
 #include "omf.h"
 #include "unpack.h"
@@ -107,6 +108,12 @@ Binary::Binary(const Options& o)
     // For DOS every relocated word may be the segment half of a far pointer
     if (!ne && !omf)
         far_reloc = reloc;
+
+    // Identify the compiler from the startup code. An explicit -e or
+    // -U analyses the file as given (a packed stub, raw records), so
+    // its entry point is not the program's startup: say nothing then.
+    if (!o.entry && !o.no_unpack)
+        compiler = identify_compiler(*this);
 
     if ((o.mz || omf) && o.hdr)
         disp_header();
@@ -241,6 +248,9 @@ std::vector<Binary::SeedEntry> Binary::seed_entries() const
                 entries.push_back({p.seg, static_cast<uint16_t>(p.off), p.name,
                                    p.local ? "local public" : "public"});
     }
+    if (compiler && compiler->main)
+        entries.push_back({compiler->main->first, compiler->main->second, "main",
+                           "compiler startup"});
     return entries;
 }
 
@@ -306,6 +316,12 @@ void Binary::relocate()
 
 void Binary::disp_header() const
 {
+    if (compiler)
+        err("Compiler                        {} ({}; confidence {}%)\n\n",
+            compiler->name, compiler->evidence, compiler->confidence);
+    else
+        err("Compiler                        unknown (no startup signature matched)\n\n");
+
     if (omf) {
         err("{} header:\n"
             "Modules                         {}\n"

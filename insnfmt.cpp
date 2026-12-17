@@ -176,6 +176,9 @@ void print_insn_r(const cs_insn& insn, const std::string& addr, uint8_t r_ah, bo
 
 std::string label_name(const Binary& b, const Analyzer::Address& a)
 {
+    if (!a.name.empty())
+        return a.name;
+
     using enum Analyzer::Address_type;
 
     switch (a.type) {

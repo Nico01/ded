@@ -32,6 +32,7 @@ struct Address {
     Address_type type = Address_type::Undef;
     int vector = -1;      // interrupt vector, for a handler installed with AH=25h
     std::vector<XRef> xref{};
+    std::string name;     // NE entry point name, if it has one
 };
 
 // One instruction reached by the traversal

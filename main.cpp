@@ -68,10 +68,16 @@ int main(int argc, char *argv[])
     try {
         const Binary bin{opts};
 
-        const size_t file_size = bin.packed.empty() ? bin.fsize() : bin.packed_size;
+        const size_t file_size = bin.ne ? bin.ne_file_size
+                               : bin.packed.empty() ? bin.fsize() : bin.packed_size;
         err(";File {}\t Size {} ({:#x}) bytes\n\n", opts.filename, file_size, file_size);
 
-        if (!bin.packed.empty())
+        if (bin.ne)
+            err(";{}: analysing {} segments ({} bytes, entry {:04x}:{:04x}), "
+                "not the DOS stub\n\n",
+                bin.ne->description, bin.ne->segments.size(), bin.fsize(),
+                bin.entry_seg, bin.entry_off);
+        else if (!bin.packed.empty())
             err(";Packed with {}: analysing the decompressed image "
                 "({} bytes, entry {:04x}:{:04x}), not the packed file\n\n",
                 bin.packed, bin.fsize(), bin.entry_seg, bin.entry_off);

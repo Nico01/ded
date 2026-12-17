@@ -95,6 +95,10 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
     err("; Jump tables: {}, {} entries followed - far pointers in the data: {}\n",
         r.tables, r.table_entries, r.far_ptrs);
     err("; Strings: {} - interrupt handlers installed: {}\n", r.strings.size(), r.handlers);
+    if (bin.ne)
+        err("; NE: {} segments, {} entry table entries, {} imports from {} modules\n",
+            bin.ne->segments.size(), bin.ne->entries.size(), bin.ne->imports.size(),
+            bin.ne->modules.size());
     err("; Not followed: {} indirect or out of file branches - {} paths into the middle of an instruction"
         " - {} paths into invalid opcodes\n\n", r.unresolved, r.overlaps, r.invalid);
 }

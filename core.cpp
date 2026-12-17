@@ -59,6 +59,28 @@ void print_string(const Binary& b, uint64_t from, const Analyzer::Str& str, uint
 // it is shown relative to the nearest code segment that can address it.
 void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, uint64_t to)
 {
+    if (b.ne) {
+        // Data belongs to an NE segment; address it by segment number
+        while (from < to) {
+            const NeSegment *seg = nullptr;
+            for (const NeSegment& s : b.ne->segments)
+                if (from >= s.image_off && from < s.image_off + s.alloc) {
+                    seg = &s;
+                    break;
+                }
+            if (!seg) { // cannot happen: the image is the segments
+                ++from;
+                continue;
+            }
+            const uint64_t end = std::min(to, seg->image_off + seg->alloc);
+            hexdump(b, std::span{b.data}.subspan(from, end - from),
+                    static_cast<uint16_t>(seg->number),
+                    static_cast<uint32_t>(from - seg->image_off));
+            from = end;
+        }
+        return;
+    }
+
     while (from < to) {
         const uint32_t linear = b.to_linear(from);
         uint32_t base = linear & ~0xffffu;
@@ -182,13 +204,35 @@ void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Re
 
 void ls_disasm(const Binary& b, const Disasm::Disassembler& d)
 {
+    const auto insn = d.make_insn();
+
+    if (b.ne) {
+        // Linear sweep, one code segment at a time
+        for (const NeSegment& s : b.ne->segments) {
+            if (!s.code)
+                continue;
+            out("\n; segment {} ({} bytes)\n", s.number, s.file_len);
+            uint64_t file = s.image_off;
+            const uint64_t end = s.image_off + s.file_len;
+            while (file < end) {
+                uint64_t addr = file - s.image_off;
+                const uint8_t *code = &b.data[file];
+                size_t size = end - file;
+                if (!cs_disasm_iter(d.handle, &code, &size, &addr, insn.get()))
+                    break;
+                print_insn(*insn, b.addr_str(static_cast<uint16_t>(s.number),
+                                             static_cast<uint16_t>(file - s.image_off)));
+                file += insn->size;
+            }
+        }
+        return;
+    }
+
     out(".start:\n");
 
     uint64_t file = b.entry;
     uint32_t seg = b.entry_seg;
     uint32_t off = b.entry_off;
-
-    const auto insn = d.make_insn();
 
     while (file < b.fsize()) {
         // Past the end of the segment: go on in the next 64K

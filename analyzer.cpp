@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <deque>
 #include <format>
 #include <ranges>
@@ -86,7 +87,7 @@ void add_label(Analyzer::Result& r, csh handle, const cs_insn& insn, uint64_t fr
                uint64_t file, Analyzer::Address_type type)
 {
     auto [it, ok] = r.labels.try_emplace(
-        file, Analyzer::Address{.value = file, .seg = target.seg, .off = target.off, .type = type});
+        file, Analyzer::Address{.value = file, .seg = target.seg, .off = target.off, .type = type, .name = {}});
 
     it->second.xref.push_back(
         Analyzer::XRef{from, seg, static_cast<uint16_t>(insn.address), insn.id, cs_insn_name(handle, insn.id)});
@@ -518,7 +519,7 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     // Which segment the table is in. Without an override it is DS, except
     // when BP is involved and it is SS.
     uint16_t seg;
-    bool assumed = false;
+    const char *assumed = "";
 
     if (m.segment == X86_REG_CS) {
         seg = in.seg;
@@ -530,11 +531,15 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
             seg = 0; // DS = CS in a .COM
         else if (v.ds.known)
             seg = v.ds.value;
-        else {
+        else if (b.ne && b.ne->autodata) {
+            // DS is the automatic data segment unless the code changed it
+            seg = static_cast<uint16_t>(b.ne->autodata);
+            assumed = " (DS unknown, table assumed in the automatic data segment)";
+        } else {
             // DS is not known. Tables in the code segment are common enough
             // to be worth trying, and the note says it is an assumption.
             seg = in.seg;
-            assumed = true;
+            assumed = " (DS unknown, table assumed in the code segment)";
         }
     } else if (m.segment == X86_REG_ES) {
         if (!v.es.known)
@@ -629,8 +634,7 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
         return 0;
 
     in.note = std::format("; jump table at {}, {} entries{}{}", b.addr_str(seg, table + idx.add),
-                          targets.size(), checked ? "" : " (no range check, guessed)",
-                          assumed ? " (DS unknown, table assumed in the code segment)" : "");
+                          targets.size(), checked ? "" : " (no range check, guessed)", assumed);
 
     Analyzer::Address_type type = (insn.id == X86_INS_CALL || insn.id == X86_INS_LCALL)
                                 ? Analyzer::Address_type::Call : Analyzer::Address_type::Jump;
@@ -685,6 +689,8 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
         seg = v.es.value;
     else if ((m.segment == X86_REG_DS || m.segment == X86_REG_INVALID) && v.ds.known)
         seg = v.ds.value;
+    else if ((m.segment == X86_REG_DS || m.segment == X86_REG_INVALID) && b.ne && b.ne->autodata)
+        seg = static_cast<uint16_t>(b.ne->autodata); // DS unless changed
     else
         return false;
 
@@ -694,6 +700,14 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
         return false;
 
     const uint64_t file = *at;
+
+    // A far pointer to an imported NE function: name it, do not follow it
+    if (b.ne) {
+        if (const auto it = b.ne->import_at.find(file); it != b.ne->import_at.end()) {
+            in.note = std::format("; import {}", it->second);
+            return true;
+        }
+    }
 
     if (!b.reloc.contains(file + 2)) // the segment word must be relocated
         return false;
@@ -748,7 +762,7 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
 
         auto [it, ok] = r.labels.try_emplace(
             file, Analyzer::Address{.value = file, .seg = seg, .off = off,
-                                    .type = Analyzer::Address_type::Handler});
+                                    .type = Analyzer::Address_type::Handler, .name = {}});
 
         if (!ok && it->second.type != Analyzer::Address_type::Start &&
             it->second.type != Analyzer::Address_type::Call)
@@ -863,6 +877,14 @@ bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& 
 
         if (f.call || f.branch) {
             if (!get_target(b, *insn, in.seg)) {
+                // A direct far call to an imported NE function: the far
+                // pointer is the instruction operand, at addr + 1
+                if (b.ne && in.note.empty()) {
+                    if (const auto it = b.ne->import_at.find(addr + 1);
+                        it != b.ne->import_at.end())
+                        in.note = std::format("; import {}", it->second);
+                }
+
                 if (in.note.empty() &&
                     (follow_table(b, handle, r, work, *insn, addr, values, past, in) > 0 ||
                      follow_far(b, handle, r, work, *insn, addr, values, in)))
@@ -944,7 +966,7 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
     Analyzer::Result r;
 
     r.labels.emplace(b.entry, Analyzer::Address{.value = b.entry, .seg = b.entry_seg,
-                                                .off = b.entry_off, .type = Analyzer::Address_type::Start});
+                                                .off = b.entry_off, .type = Analyzer::Address_type::Start, .name = {}});
     r.segs.insert(b.entry_seg);
 
     // Bytes that belong to a decoded instruction. Not vector<bool>: its
@@ -952,9 +974,34 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
     std::vector<uint8_t> owned(b.fsize(), false);
     std::deque<Loc> work{{b.entry_seg, b.entry_off}};
 
+    // NE entry table entries (exported functions, window procedures, ...)
+    // are entry points nothing in the file necessarily calls.
+    if (b.ne) {
+        for (const NeEntryPoint& e : b.ne->entries) {
+            const auto file = b.to_file(e.seg, e.off);
+            if (!file)
+                continue;
+            auto [it, ok] = r.labels.try_emplace(
+                *file, Analyzer::Address{.value = *file, .seg = e.seg, .off = e.off,
+                                         .type = Analyzer::Address_type::Call, .name = {}});
+            if (!e.name.empty() && it->second.name.empty()) {
+                // Label names must be one token
+                std::string name = e.name;
+                for (char& c : name)
+                    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '@' && c != '$')
+                        c = '_';
+                it->second.name = name;
+            }
+            it->second.xref.push_back(Analyzer::XRef{
+                *file, e.seg, e.off, 0,
+                std::format("{} ordinal {}", e.exported ? "export" : "entry", e.ordinal)});
+            work.push_back(Loc{e.seg, e.off});
+        }
+    }
+
     // A relocated word with a word before it is a far pointer in the data:
     // a function pointer table, a handler, a vtable. Follow it.
-    for (uint64_t file : b.reloc) {
+    for (uint64_t file : b.far_reloc) {
         if (file < b.image + 2)
             continue;
 
@@ -966,11 +1013,26 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
 
         auto [it, ok] = r.labels.try_emplace(
             *to, Analyzer::Address{.value = *to, .seg = target.seg, .off = target.off,
-                                   .type = Analyzer::Address_type::Call});
+                                   .type = Analyzer::Address_type::Call, .name = {}});
 
-        const uint32_t linear = b.to_linear(file - 2);
-        it->second.xref.push_back(Analyzer::XRef{file - 2, static_cast<uint16_t>(linear >> 4),
-                                                 static_cast<uint16_t>(linear & 0xf), 0, "far pointer"});
+        uint16_t xseg;
+        uint16_t xoff;
+        if (b.ne) {
+            // The pointer sits in some NE segment; name it by that segment
+            xseg = 0;
+            xoff = 0;
+            for (const NeSegment& s : b.ne->segments)
+                if (file - 2 >= s.image_off && file - 2 < s.image_off + s.alloc) {
+                    xseg = static_cast<uint16_t>(s.number);
+                    xoff = static_cast<uint16_t>(file - 2 - s.image_off);
+                    break;
+                }
+        } else {
+            const uint32_t linear = b.to_linear(file - 2);
+            xseg = static_cast<uint16_t>(linear >> 4);
+            xoff = static_cast<uint16_t>(linear & 0xf);
+        }
+        it->second.xref.push_back(Analyzer::XRef{file - 2, xseg, xoff, 0, "far pointer"});
         work.push_back(target);
         ++r.far_ptrs;
     }

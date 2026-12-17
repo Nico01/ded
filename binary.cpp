@@ -5,6 +5,7 @@
 #include <type_traits>
 
 #include "binary.h"
+#include "ne.h"
 #include "unpack.h"
 #include "utils.h"
 
@@ -50,9 +51,21 @@ Binary::Binary(const Options& o)
             throw std::runtime_error{std::format("{}: File format not recognized", o.filename)};
 
         // An explicit -e points into the file as given, so it also turns
-        // unpacking off; -U/--no-unpack does the same on its own.
+        // unpacking (and NE loading) off; -U/--no-unpack does the same on
+        // its own, analysing the DOS stub of an NE file.
         if (!o.no_unpack && !o.entry) {
-            if (auto u = try_unpack(data)) {
+            if (auto n = try_load_ne(data)) {
+                ne = std::move(n->info);
+                ne_file_size = fsize();
+                data = std::move(n->image);
+                reloc = std::move(n->reloc);
+                far_reloc = std::move(n->far_reloc);
+                header.cs = n->cs;
+                header.ip = n->ip;
+                header.ss = n->ss;
+                header.sp = n->sp;
+                header.num_relocs = static_cast<uint16_t>(reloc.size());
+            } else if (auto u = try_unpack(data)) {
                 packed = u->description;
                 packed_size = fsize();
                 data = std::move(u->image);
@@ -69,8 +82,12 @@ Binary::Binary(const Options& o)
     set_entry(o); // sets image and org, which relocate() needs
     set_exe_size(o);
 
-    if (o.mz && header.num_relocs && packed.empty())
+    if (o.mz && header.num_relocs && packed.empty() && !ne)
         relocate();
+
+    // For DOS every relocated word may be the segment half of a far pointer
+    if (!ne)
+        far_reloc = reloc;
 
     if (o.mz && o.hdr)
         disp_header();
@@ -82,8 +99,8 @@ void Binary::set_entry(const Options& o)
     org = 0x100; // a .COM is loaded after the PSP
 
     if (o.mz) {
-        // A decompressed image has no header in front of it any more.
-        image = packed.empty() ? static_cast<uint64_t>(header.header_paragraphs) * 16 : 0;
+        // A decompressed or NE load image has no header in front of it
+        image = (packed.empty() && !ne) ? static_cast<uint64_t>(header.header_paragraphs) * 16 : 0;
         org = 0;
 
         if (image >= fsize())
@@ -131,6 +148,17 @@ void Binary::set_entry(const Options& o)
 
 std::optional<uint64_t> Binary::to_file(uint16_t seg, uint16_t off) const
 {
+    if (ne) {
+        // Segment values are NE segment numbers, not paragraphs: the image
+        // is the segments concatenated, however large the total is.
+        if (seg < 1 || seg > ne->segments.size())
+            return std::nullopt;
+        const NeSegment& s = ne->segments[seg - 1];
+        if (off >= s.alloc)
+            return std::nullopt;
+        return s.image_off + off;
+    }
+
     const uint32_t linear = (seg * 16u + off) & 0xfffff;
 
     if (linear < org)
@@ -154,7 +182,7 @@ std::string Binary::addr_str(uint16_t seg, uint16_t off) const
 
 void Binary::set_exe_size(const Options& o)
 {
-    if (!o.mz || !packed.empty()) {
+    if (!o.mz || !packed.empty() || ne) {
         size = fsize();
         return;
     }
@@ -196,6 +224,45 @@ void Binary::relocate()
 
 void Binary::disp_header() const
 {
+    if (ne) {
+        err("{} header:\n"
+            "Module                          {}\n"
+            "Flags                           {:#06x}{}\n"
+            "Automatic data segment          {}\n"
+            "Entry point (segment:offset)    {:04x}:{:04x}\n"
+            "Initial stack (segment:offset)  {:04x}:{:04x}\n"
+            "Relocation records              {} ({} OS fixups)\n\n",
+            ne->description, ne->module_name.empty() ? "(unnamed)" : ne->module_name,
+            ne->flags, ne->dll ? " (DLL)" : "", ne->autodata, header.cs, header.ip,
+            header.ss, header.sp, ne->reloc_count, ne->osfixups);
+
+        err("Segments:\n\t#\ttype\tfile bytes\talloc\tflags\n");
+        for (const NeSegment& s : ne->segments)
+            err("\t{}\t{}\t{}\t\t{}\t{:#06x}\n", s.number, s.code ? "code" : "data",
+                s.file_len, s.alloc, s.flags);
+
+        if (!ne->modules.empty()) {
+            err("\nImported modules:\n");
+            for (const std::string& m : ne->modules)
+                err("\t{}\n", m);
+        }
+        if (!ne->imports.empty()) {
+            err("\nImports ({}):\n", ne->imports.size());
+            for (const std::string& i : ne->imports)
+                err("\t{}\n", i);
+        }
+        if (!ne->entries.empty()) {
+            err("\nEntry table ({} entries):\n", ne->entries.size());
+            for (const NeEntryPoint& e : ne->entries)
+                err("\t#{}\t{:04x}:{:04x}\t{}{}\n", e.ordinal, e.seg, e.off,
+                    e.name.empty() ? "" : e.name, e.exported ? " (exported)" : "");
+        }
+        for (const std::string& w : ne->warnings)
+            err("\nWarning: {}\n", w);
+        err("_________________________________________\n\n");
+        return;
+    }
+
     if (!packed.empty())
         err("Packed with {}, decompressed to {} bytes; header values below are "
             "the original program's\n\n", packed, fsize());

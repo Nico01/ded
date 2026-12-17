@@ -232,3 +232,49 @@ void print_label(const Binary& b, const Analyzer::Address& a)
         break;
     }
 }
+
+std::string data_label_name(const Binary& b, const Analyzer::DataLabel& a)
+{
+    if (!a.name.empty())
+        return a.name;
+    return (a.is_string ? "str_" : "data_") + b.addr_str(a.seg, a.off);
+}
+
+namespace {
+
+const char *data_ref_word(Analyzer::Data_ref kind)
+{
+    using enum Analyzer::Data_ref;
+    switch (kind) {
+    case Read: return "read";
+    case Write: return "write";
+    case ReadWrite: return "read-write";
+    case Address: return "address";
+    case Table: return "table";
+    case Pointer: return "pointer";
+    }
+    return "";
+}
+
+} // namespace
+
+void print_data_xref(const Binary& b, const Analyzer::DataLabel& a)
+{
+    out(" ~ xref: [ ");
+    for (const auto& x : a.xref) {
+        // "far pointer" already says what kind of reference it is
+        if (x.istr == "far pointer")
+            out("'{}, {}' ", b.addr_str(x.seg, x.off), x.istr);
+        else
+            out("'{}, {} {}{}' ", b.addr_str(x.seg, x.off), x.istr,
+                data_ref_word(x.kind), x.assumed ? ", DS assumed" : "");
+    }
+    out("]");
+}
+
+void print_data_label(const Binary& b, const Analyzer::DataLabel& a)
+{
+    out("\n; {}", data_label_name(b, a));
+    print_data_xref(b, a);
+    out("\n");
+}

@@ -35,17 +35,22 @@ void disasm(const Options& o, const Binary& b)
 {
     const Disasm::Disassembler d;
 
-    if (o.syntax)
-        d.set_syntax(str_to_opt(o.syntax_name));
-
     if (!o.recursive) {
+        if (o.syntax)
+            d.set_syntax(str_to_opt(o.syntax_name));
         ls_disasm(b, d);
         return;
     }
 
+    // Analyse in Intel syntax whatever the listing syntax: Capstone's
+    // AT&T mode reverses the operands in the detail too, which the
+    // analysis does not expect. Syntax is a printing choice.
     const Analyzer::Result r = Analyzer::analyze(b, d);
 
-    rt_print(b, d, r);
+    if (o.syntax)
+        d.set_syntax(str_to_opt(o.syntax_name));
+
+    rt_print(b, d, r, o.syntax && o.syntax_name == "att");
 
     if (o.verbose)
         print_stats(b, r);

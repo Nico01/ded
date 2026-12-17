@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <set>
 #include <span>
 
@@ -32,8 +34,10 @@ bool writes_reg(const cs_insn& insn, Pred pred)
 bool is_ah_or_ax(unsigned int r) { return r == X86_REG_AH || r == X86_REG_AX || r == X86_REG_EAX; }
 bool is_al_or_ax(unsigned int r) { return r == X86_REG_AL || r == X86_REG_AX || r == X86_REG_EAX; }
 
-// A string the analysis recognised, printed as text instead of hex
-void print_string(const Binary& b, uint64_t from, const Analyzer::Str& str, uint64_t to)
+// A string the analysis recognised, printed as text instead of hex, with
+// the references to it when it has a data label
+void print_string(const Binary& b, const Analyzer::Result& r, uint64_t from,
+                  const Analyzer::Str& str, uint64_t to)
 {
     std::string text;
 
@@ -52,12 +56,16 @@ void print_string(const Binary& b, uint64_t from, const Analyzer::Str& str, uint
         }
     }
 
-    out("\n; str_{}: \"{}\"\n", b.addr_str(str.seg, str.off), text);
+    out("\n; str_{}: \"{}\"", b.addr_str(str.seg, str.off), text);
+    if (const auto label = r.data.find(from); label != r.data.end())
+        print_data_xref(b, label->second);
+    out("\n");
 }
 
 // Print bytes [from, to) of the file as data. Data has no segment of its own:
 // it is shown relative to the nearest code segment that can address it.
-void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, uint64_t to)
+void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, uint64_t to,
+              bool header = true)
 {
     if (b.segmented()) {
         // Data belongs to a segment; address it by segment number. The
@@ -77,7 +85,8 @@ void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, ui
             }
             const uint64_t end = std::min(to, seg->image_off + seg->alloc);
             hexdump(b, std::span{b.data}.subspan(from, end - from), seg->seg_value,
-                    static_cast<uint32_t>(from - seg->image_off));
+                    static_cast<uint32_t>(from - seg->image_off), header);
+            header = false;
             from = end;
         }
         return;
@@ -101,29 +110,147 @@ void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, ui
         const uint32_t off = (linear - base) & 0xfffff;
         const size_t size = std::min<uint64_t>(to - from, 0x10000 - off);
 
-        hexdump(b, std::span{b.data}.subspan(from, size), static_cast<uint16_t>(base >> 4), off);
+        hexdump(b, std::span{b.data}.subspan(from, size), static_cast<uint16_t>(base >> 4), off,
+                header);
+        header = false;
 
         from += size;
     }
 }
 
+// Print a gap between instructions as data: recognised strings as text,
+// referenced locations with their label and cross-references, the rest as
+// hex. A string's label line is its text line, with the xrefs appended.
 void dump_data(const Binary& b, const Analyzer::Result& r, uint64_t from, uint64_t to)
 {
-    while (from < to) {
-        const auto it = r.strings.lower_bound(from);
+    bool header = true; // "; Data:" once per hex run, not once per label
 
-        if (it == r.strings.end() || it->first >= to) {
-            dump_hex(b, r.segs, from, to);
-            return;
+    while (from < to) {
+        const auto sit = r.strings.lower_bound(from);
+        const auto dit = r.data.lower_bound(from);
+        const bool have_string = sit != r.strings.end() && sit->first < to;
+        const bool have_label = dit != r.data.end() && dit->first < to;
+
+        uint64_t next = to;
+        if (have_string)
+            next = std::min(next, sit->first);
+        if (have_label)
+            next = std::min(next, dit->first);
+
+        if (next > from) {
+            dump_hex(b, r.segs, from, next, header);
+            header = false;
+            from = next;
+            continue;
         }
 
-        if (it->first > from)
-            dump_hex(b, r.segs, from, it->first);
+        if (have_string && sit->first == from) {
+            const uint64_t end = std::min(to, sit->first + sit->second.len);
+            print_string(b, r, sit->first, sit->second, end);
+            header = true;
+            from = end;
+            continue;
+        }
 
-        const uint64_t end = std::min(to, it->first + it->second.len);
-        print_string(b, it->first, it->second, end);
+        // A data label: its line, then hex up to the next string or label
+        print_data_label(b, dit->second);
+        uint64_t end = to;
+        if (const auto s = r.strings.upper_bound(from); s != r.strings.end())
+            end = std::min(end, s->first);
+        if (const auto l = r.data.upper_bound(from); l != r.data.end())
+            end = std::min(end, l->first);
+        end = std::min(end, to);
+        dump_hex(b, r.segs, from, end, header);
+        header = false;
         from = end;
     }
+}
+
+// Replace the number Capstone printed for an operand with a label name.
+// The spellings differ by syntax (0x1234 intel/att, 1234h masm, plain
+// decimal for small values); the token must stand alone, so the 2 in
+// 0x12 is not a match for the value 2.
+bool replace_value(std::string& text, uint16_t value, const std::string& name)
+{
+    const std::array<std::string, 4> candidates{
+        std::format("{:#x}", value), std::format("{:x}h", value),
+        std::format("0{:x}h", value), std::format("{}", value)};
+
+    for (const std::string& cand : candidates) {
+        size_t pos = 0;
+        while ((pos = text.find(cand, pos)) != std::string::npos) {
+            const bool before_ok = pos == 0 ||
+                !(std::isalnum(static_cast<unsigned char>(text[pos - 1])) ||
+                  text[pos - 1] == '_');
+            const size_t after = pos + cand.size();
+            const bool after_ok = after >= text.size() ||
+                !(std::isalnum(static_cast<unsigned char>(text[after])) ||
+                  text[after] == '_');
+            if (before_ok && after_ok) {
+                text.replace(pos, cand.size(), name);
+                return true;
+            }
+            ++pos;
+        }
+    }
+    return false;
+}
+
+// The operand text of an instruction with data labels substituted for the
+// raw numbers, mirroring labels in branch operands. Operands are matched
+// to the comma-separated parts of Capstone's text (reversed in AT&T
+// syntax), so `cmp word ptr [0x1234], 0x1234` labels only the memory
+// operand. Empty when nothing could be substituted.
+std::string labelled_operands(const Binary& b, const Analyzer::Result& r, const cs_insn& insn,
+                              const std::vector<Analyzer::Operand_label>& labels, bool att)
+{
+    // Split on top-level commas: [bx + si] and 0x1234(%bx,%si,2) keep theirs
+    std::vector<std::string> parts;
+    std::string part;
+    int depth = 0;
+    for (const char c : std::string_view(insn.op_str)) {
+        if (c == '[' || c == '(')
+            ++depth;
+        else if (c == ']' || c == ')')
+            --depth;
+        if (c == ',' && depth == 0) {
+            parts.push_back(part);
+            part.clear();
+        } else {
+            part += c;
+        }
+    }
+    parts.push_back(part);
+
+    const int op_count = insn.detail->x86.op_count;
+    if (static_cast<int>(parts.size()) != op_count)
+        return {};
+
+    bool changed = false;
+    for (const Analyzer::Operand_label& l : labels) {
+        std::string name;
+        if (const auto it = r.data.find(l.target); it != r.data.end())
+            name = data_label_name(b, it->second) + l.suffix;
+        else if (const auto it = r.labels.find(l.target);
+                 it != r.labels.end() && it->second.visited)
+            name = label_name(b, it->second) + l.suffix;
+        if (name.empty())
+            continue;
+
+        std::string& text = parts[att ? op_count - 1 - l.operand : l.operand];
+        changed = replace_value(text, l.value, name) || changed;
+    }
+
+    if (!changed)
+        return {};
+
+    std::string joined;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i)
+            joined += ',';
+        joined += parts[i];
+    }
+    return joined;
 }
 
 } // namespace
@@ -166,7 +293,8 @@ void Registers::set_reg(const cs_insn& insn)
 
 // Print the result of the analysis: the instructions reached by the traversal
 // as code, everything in between as data.
-void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Result& r)
+void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Result& r,
+              bool att_syntax)
 {
     const auto insn = d.make_insn();
     uint64_t pos = b.image; // first byte not printed yet
@@ -193,7 +321,22 @@ void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Re
                     extern_fixup = extern_fixup || b.import_name(i) != nullptr;
 
             if (!extern_fixup) {
-                if (const auto target = Analyzer::direct_target(d.handle, b, *insn, in.seg)) {
+                // direct_target expects Intel operand order; in AT&T
+                // syntax Capstone reverses the detail operands too
+                std::optional<uint64_t> target;
+                if (att_syntax) {
+                    const auto intel = d.make_insn();
+                    d.set_syntax(CS_OPT_SYNTAX_INTEL);
+                    uint64_t a2 = in.off;
+                    const uint8_t *c2 = &b.data[address];
+                    size_t s2 = b.fsize() - address;
+                    if (cs_disasm_iter(d.handle, &c2, &s2, &a2, intel.get()))
+                        target = Analyzer::direct_target(d.handle, b, *intel, in.seg);
+                    d.set_syntax(CS_OPT_SYNTAX_ATT);
+                } else {
+                    target = Analyzer::direct_target(d.handle, b, *insn, in.seg);
+                }
+                if (target) {
                 // Only name a target an instruction actually starts at: one
                 // landing inside another instruction has no label line in
                 // the listing, and its raw address says so more honestly
@@ -201,6 +344,12 @@ void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Re
                     label != r.labels.end() && label->second.visited)
                     operand = label_name(b, label->second);
                 }
+            }
+
+            // Operands referring to labelled data print the label
+            if (operand.empty()) {
+                if (const auto it = r.operand_labels.find(address); it != r.operand_labels.end())
+                    operand = labelled_operands(b, r, *insn, it->second, att_syntax);
             }
 
             print_insn_r(*insn, b.addr_str(in.seg, in.off), in.ah, in.exit, in.note, operand);

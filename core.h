@@ -21,5 +21,6 @@ struct Registers {
     [[nodiscard]] int al_value() const noexcept { return al ? *al : -1; }
 };
 
-void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Result& r);
+void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Result& r,
+              bool att_syntax);
 void ls_disasm(const Binary& b, const Disasm::Disassembler& d);

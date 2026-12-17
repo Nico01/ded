@@ -25,5 +25,6 @@ void err(std::format_string<Args...> fmt, Args&&... args)
     std::fwrite(s.data(), 1, s.size(), stderr);
 }
 
-void hexdump(const Binary& b, std::span<const uint8_t> data, uint16_t seg, uint32_t off);
+void hexdump(const Binary& b, std::span<const uint8_t> data, uint16_t seg, uint32_t off,
+             bool header = true);
 void print_stats(const Binary& b, const Analyzer::Result& r);

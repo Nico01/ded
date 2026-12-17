@@ -52,11 +52,53 @@ struct Str {
     size_t len; // including the terminator
 };
 
+// How an instruction (or a pointer in the data) refers to a data location
+enum class Data_ref { Read, Write, ReadWrite, Address, Table, Pointer };
+
+// One reference to a data location. `assumed` means the segment was not
+// known at the reference and was assumed (the code segment, or the NE
+// automatic data segment / OMF DGROUP), as jump tables already do.
+struct DataXRef {
+    uint64_t address; // file offset of the referencing instruction/pointer
+    uint16_t seg;
+    uint16_t off;
+    std::string istr; // mnemonic, or "far pointer", "public", ...
+    Data_ref kind;
+    bool assumed = false;
+};
+
+// A referenced data location, labelled in the listing
+struct DataLabel {
+    uint64_t value = 0; // file offset
+    uint16_t seg = 0;
+    uint16_t off = 0;
+    std::string name;   // OMF public name, if it has one
+    bool assumed = false; // seg:off rests on an assumed segment (see DataXRef)
+    bool is_string = false;
+    size_t str_len = 0; // including the terminator, when is_string
+    std::vector<DataXRef> xref{};
+};
+
+// An operand that refers to a labelled location, so the listing can print
+// the label instead of the raw number. `value` is the number Capstone
+// prints for the operand (displacement or immediate); `suffix` is added
+// to the label name for a reference into the middle of a string.
+struct Operand_label {
+    int operand;
+    uint16_t value;
+    uint64_t target; // file offset of the labelled location
+    std::string suffix;
+};
+
 struct Result {
     std::map<uint64_t, Address> labels; // branch and call targets
     std::map<uint64_t, Insn> code;      // every instruction reached, by file offset
     std::set<uint16_t> segs;            // code segments found
     std::map<uint64_t, Str> strings;    // strings found through DOS calls, by file offset
+    std::map<uint64_t, DataLabel> data; // referenced data locations, by file offset
+    // Operands referring to labelled data, by instruction file offset
+    std::map<uint64_t, std::vector<Operand_label>> operand_labels;
+    size_t data_refs = 0;               // references to data locations found
     size_t unresolved = 0;              // branches whose target is unknown or outside the file
     size_t tables = 0;                  // jump tables resolved
     size_t table_entries = 0;           // entries followed through them

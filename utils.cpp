@@ -4,9 +4,11 @@
 #include "utils.h"
 
 // Modified version of http://grapsus.net/blog/post/Hexadecimal-dump-in-C
-void hexdump(const Binary& b, std::span<const uint8_t> data, uint16_t seg, uint32_t off)
+void hexdump(const Binary& b, std::span<const uint8_t> data, uint16_t seg, uint32_t off,
+             bool header)
 {
-    out("\n; Data:\n");
+    if (header)
+        out("\n; Data:\n");
 
     const size_t size = data.size();
     const size_t padded = size + (size % 16 ? 16 - size % 16 : 0);
@@ -95,6 +97,7 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
     err("; Jump tables: {}, {} entries followed - far pointers in the data: {}\n",
         r.tables, r.table_entries, r.far_ptrs);
     err("; Strings: {} - interrupt handlers installed: {}\n", r.strings.size(), r.handlers);
+    err("; Data labels: {} - data references: {}\n", r.data.size(), r.data_refs);
     if (bin.ne)
         err("; NE: {} segments, {} entry table entries, {} imports from {} modules\n",
             bin.ne->segments.size(), bin.ne->entries.size(), bin.ne->imports.size(),

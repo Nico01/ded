@@ -3,6 +3,7 @@
 #include <cctype>
 #include <deque>
 #include <format>
+#include <iterator>
 #include <ranges>
 #include <utility>
 #include <vector>
@@ -228,6 +229,12 @@ struct Value {
     uint16_t scale = 1;
     uint16_t add = 0;
     bool segment = false; // a segment of the program, from a relocated word
+    // Where a known value was loaded from (`mov reg, imm` / `lea reg, [..]`),
+    // so a pointer used later can label that operand. set_at is a file
+    // offset, empty when the value did not come from such an instruction.
+    std::optional<uint64_t> set_at;
+    int set_op = -1;
+    std::string set_mnemonic;
 };
 
 struct Values {
@@ -303,7 +310,7 @@ void track(Values& v, const cs_insn& insn, uint64_t addr, const Binary& b, uint1
 
     auto set = [&](int i, uint16_t value, int src = -1, uint16_t scale = 1, uint16_t add = 0)
     {
-        v.r[i] = Value { true, value, src, scale, add };
+        v.r[i] = Value { true, value, src, scale, add, false, std::nullopt, -1, {} };
     };
 
     // reg = factor * reg, whatever reg held
@@ -312,14 +319,14 @@ void track(Values& v, const cs_insn& insn, uint64_t addr, const Binary& b, uint1
         Value old = v.r[i];
         v.r[i] = Value { old.known, static_cast<uint16_t>(old.value * factor),
                          old.src < 0 ? i : old.src, static_cast<uint16_t>(old.scale * factor),
-                         static_cast<uint16_t>(old.add * factor), false };
+                         static_cast<uint16_t>(old.add * factor), false, std::nullopt, -1, {} };
     };
 
     auto offset = [&](int i, uint16_t delta)
     {
         Value old = v.r[i];
         v.r[i] = Value { old.known, static_cast<uint16_t>(old.value + delta), old.src, old.scale,
-                         static_cast<uint16_t>(old.add + delta), false };
+                         static_cast<uint16_t>(old.add + delta), false, std::nullopt, -1, {} };
     };
 
     if (x.op_count == 2 && x.operands[0].type == X86_OP_REG && reg_index(x.operands[0].reg) >= 0) {
@@ -332,6 +339,9 @@ void track(Values& v, const cs_insn& insn, uint64_t addr, const Binary& b, uint1
                 set(d, imm);
                 // DOS adds the load segment to this word: it is a segment
                 v.r[d].segment = b.reloc.count(addr + insn.size - 2) != 0;
+                v.r[d].set_at = addr;
+                v.r[d].set_op = 1;
+                v.r[d].set_mnemonic = insn.mnemonic;
             }
             else if (s >= 0) {
                 v.r[d] = v.r[s];
@@ -340,7 +350,7 @@ void track(Values& v, const cs_insn& insn, uint64_t addr, const Binary& b, uint1
                     v.r[d].src = s;
             }
             else if (x.operands[1].type == X86_OP_REG && x.operands[1].reg == X86_REG_CS)
-                v.r[d] = Value { true, cs, -1, 1, 0, true };
+                v.r[d] = Value { true, cs, -1, 1, 0, true, std::nullopt, -1, {} };
             else if (x.operands[1].type == X86_OP_REG && x.operands[1].reg == X86_REG_DS)
                 v.r[d] = v.ds;
             else if (x.operands[1].type == X86_OP_REG && x.operands[1].reg == X86_REG_ES)
@@ -352,9 +362,12 @@ void track(Values& v, const cs_insn& insn, uint64_t addr, const Binary& b, uint1
             return;
         case X86_INS_LEA:
             if (x.operands[1].type == X86_OP_MEM && x.operands[1].mem.base == X86_REG_INVALID &&
-                x.operands[1].mem.index == X86_REG_INVALID)
+                x.operands[1].mem.index == X86_REG_INVALID) {
                 set(d, static_cast<uint16_t>(x.operands[1].mem.disp));
-            else
+                v.r[d].set_at = addr;
+                v.r[d].set_op = 1;
+                v.r[d].set_mnemonic = insn.mnemonic;
+            } else
                 v.r[d] = Value();
             return;
         case X86_INS_XOR:
@@ -408,7 +421,7 @@ void track(Values& v, const cs_insn& insn, uint64_t addr, const Binary& b, uint1
             if (s >= 0 && v.r[s].known && v.r[s].segment)
                 seg = v.r[s];
             else if (src == X86_REG_CS)
-                seg = Value { true, cs, -1, 1, 0, true };
+                seg = Value { true, cs, -1, 1, 0, true, std::nullopt, -1, {} };
             else
                 seg = Value();
 
@@ -418,7 +431,7 @@ void track(Values& v, const cs_insn& insn, uint64_t addr, const Binary& b, uint1
         if (d >= 0 && (src == X86_REG_DS || src == X86_REG_ES || src == X86_REG_CS)) {
             const Value& seg = src == X86_REG_DS ? v.ds : src == X86_REG_ES ? v.es : Value();
 
-            v.r[d] = src == X86_REG_CS ? Value { true, cs, -1, 1, 0, true } : seg;
+            v.r[d] = src == X86_REG_CS ? Value { true, cs, -1, 1, 0, true, std::nullopt, -1, {} } : seg;
             return;
         }
     }
@@ -520,6 +533,127 @@ size_t table_size(const std::vector<Past>& past, int index_reg, int src_reg)
 uint16_t read16(const Binary& b, uint64_t file)
 {
     return b.data[file] | (b.data[file + 1] << 8);
+}
+
+// ---- Data cross-references ----
+
+// Label names must be one token
+std::string sanitize_name(std::string name)
+{
+    for (char& c : name)
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '@' && c != '$')
+            c = '_';
+    return name;
+}
+
+void add_operand_label(Analyzer::Result& r, uint64_t insn, int operand, uint16_t value,
+                       uint64_t target, const std::string& suffix = "")
+{
+    auto& labels = r.operand_labels[insn];
+    for (const auto& l : labels)
+        if (l.operand == operand && l.target == target && l.suffix == suffix)
+            return;
+    labels.push_back(Analyzer::Operand_label{operand, value, target, suffix});
+}
+
+// Record a reference to the data location at file offset `target`. A
+// reference into the middle of a recognised string attaches to the string
+// label instead, with the offset noted; the returned suffix lets an
+// operand print `str_...+0x3`. Returns the labelled location and suffix.
+std::pair<uint64_t, std::string> add_data_ref(Analyzer::Result& r, uint64_t target, uint16_t seg,
+                                              uint16_t off, Analyzer::DataXRef xref,
+                                              const std::string& name = "",
+                                              bool is_string = false, size_t str_len = 0)
+{
+    std::string suffix;
+
+    if (!is_string && !r.strings.empty()) {
+        auto it = r.strings.upper_bound(target);
+        if (it != r.strings.begin()) {
+            --it;
+            if (target > it->first && target < it->first + it->second.len) {
+                suffix = std::format("+{:#x}", target - it->first);
+                xref.istr += suffix;
+                seg = it->second.seg;
+                off = it->second.off;
+                is_string = true;
+                str_len = it->second.len;
+                target = it->first;
+            }
+        }
+    }
+
+    auto [it, ok] = r.data.try_emplace(
+        target, Analyzer::DataLabel{.value = target, .seg = seg, .off = off,
+                                    .name = sanitize_name(name),
+                                    .assumed = xref.assumed, .is_string = is_string,
+                                    .str_len = str_len, .xref = {}});
+    Analyzer::DataLabel& label = it->second;
+
+    if (!ok) {
+        // A reference with a known segment names the location better than
+        // one that had to assume it
+        if (label.assumed && !xref.assumed) {
+            label.seg = seg;
+            label.off = off;
+            label.assumed = false;
+        }
+        if (label.name.empty() && !name.empty())
+            label.name = sanitize_name(name);
+        if (is_string && !label.is_string) {
+            label.is_string = true;
+            label.str_len = str_len;
+        } else if (is_string && str_len > label.str_len) {
+            label.str_len = str_len;
+        }
+    }
+
+    for (const auto& x : label.xref)
+        if (x.address == xref.address && x.istr == xref.istr && x.kind == xref.kind &&
+            x.assumed == xref.assumed)
+            return {target, suffix};
+
+    label.xref.push_back(std::move(xref));
+    return {target, suffix};
+}
+
+// Which segment a data reference is in, from its override and what the
+// block tracking knows about DS/ES. Unknown DS is assumed, as for jump
+// tables: the NE automatic data segment / OMF DGROUP when there is one,
+// else the code segment. Unknown ES and stack references (SS, BP-based)
+// cannot be placed and are not ok.
+struct Seg_res {
+    bool ok = false;
+    uint16_t seg = 0;
+    bool assumed = false;
+};
+
+Seg_res data_segment(const Binary& b, unsigned int override_reg, const Values& v, uint16_t cs,
+                     bool bp_based)
+{
+    if (override_reg == X86_REG_CS)
+        return {true, cs, false};
+    if (override_reg == X86_REG_ES) {
+        if (v.es.known)
+            return {true, v.es.value, false};
+        // In a .COM ES starts out equal to CS; it may have been changed
+        // since, so the segment is an assumption
+        if (b.type == Bin_type::Com)
+            return {true, 0, true};
+        return {};
+    }
+    if (override_reg != X86_REG_DS && override_reg != X86_REG_INVALID)
+        return {}; // SS/FS/GS: not tracked
+
+    if (bp_based)
+        return {}; // SS, which is not tracked
+    if (b.type == Bin_type::Com)
+        return {true, 0, false}; // DS = CS in a .COM
+    if (v.ds.known)
+        return {true, v.ds.value, false};
+    if (const auto data_seg = b.data_seg())
+        return {true, *data_seg, true};
+    return {true, cs, true};
 }
 
 // Follow an indirect branch through a jump table. Returns the entries added.
@@ -662,6 +796,15 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     in.note = std::format("; jump table at {}, {} entries{}{}", b.addr_str(seg, table + idx.add),
                           targets.size(), checked ? "" : " (no range check, guessed)", assumed);
 
+    // The table itself is data this instruction refers to
+    add_data_ref(r, file, seg, static_cast<uint16_t>(table + idx.add),
+                 Analyzer::DataXRef{addr, in.seg, in.off,
+                                    std::string(cs_insn_name(handle, insn.id)) +
+                                        (checked ? "" : " guessed"),
+                                    Analyzer::Data_ref::Table, assumed[0] != '\0'});
+    if ((static_cast<uint32_t>(m.disp) & 0xffff) == ((table + idx.add) & 0xffff))
+        add_operand_label(r, addr, 0, static_cast<uint16_t>(m.disp), file);
+
     Analyzer::Address_type type = (insn.id == X86_INS_CALL || insn.id == X86_INS_LCALL)
                                 ? Analyzer::Address_type::Call : Analyzer::Address_type::Jump;
 
@@ -708,6 +851,7 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
     }
 
     uint16_t seg;
+    bool assumed = false;
 
     if (m.segment == X86_REG_CS)
         seg = in.seg;
@@ -715,9 +859,10 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
         seg = v.es.value;
     else if ((m.segment == X86_REG_DS || m.segment == X86_REG_INVALID) && v.ds.known)
         seg = v.ds.value;
-    else if ((m.segment == X86_REG_DS || m.segment == X86_REG_INVALID) && b.data_seg())
+    else if ((m.segment == X86_REG_DS || m.segment == X86_REG_INVALID) && b.data_seg()) {
         seg = *b.data_seg(); // DS unless changed
-    else
+        assumed = true;
+    } else
         return false;
 
     const auto at = b.to_file(seg, static_cast<uint16_t>(off));
@@ -745,6 +890,13 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
 
     in.note = std::format("; far pointer at {} -> {}", b.addr_str(seg, off),
                           b.addr_str(target.seg, target.off));
+
+    // The pointer itself is data this instruction refers to
+    add_data_ref(r, file, seg, static_cast<uint16_t>(off),
+                 Analyzer::DataXRef{addr, in.seg, in.off, cs_insn_name(handle, insn.id),
+                                    Analyzer::Data_ref::Pointer, assumed});
+    if (base < 0 && index < 0)
+        add_operand_label(r, addr, 0, static_cast<uint16_t>(m.disp), file);
 
     add_label(r, handle, insn, addr, in.seg, target, *to,
               insn.id == X86_INS_LCALL ? Analyzer::Address_type::Call : Analyzer::Address_type::Jump);
@@ -801,6 +953,10 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
 
         in.note = std::format("; int {:#04x} handler at {}", al, b.addr_str(seg, off));
 
+        // Label the operand that loaded DX with the handler's offset
+        if (v.r[2].set_at && !v.r[2].segment)
+            add_operand_label(r, *v.r[2].set_at, v.r[2].set_op, off, file);
+
         work.push_back(Loc { seg, off });
         ++r.handlers;
         return true;
@@ -844,6 +1000,14 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
 
     if (!ok && len > it->second.len)
         it->second.len = len;
+
+    add_data_ref(r, file, seg, off,
+                 Analyzer::DataXRef{addr, in.seg, in.off, "int 21h",
+                                    Analyzer::Data_ref::Address, false},
+                 "", true, it->second.len);
+    // Label the operand that loaded DX with the string's offset
+    if (v.r[2].set_at && !v.r[2].segment)
+        add_operand_label(r, *v.r[2].set_at, v.r[2].set_op, off, file);
 
     in.note = std::format("; {} at {}", what, b.addr_str(seg, off));
     return false;
@@ -958,6 +1122,272 @@ bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& 
     r.unresolved = unresolved;
 
     return changed;
+}
+
+// Collect references to data locations, now that the code is final: direct
+// memory operands, memory operands through a register whose value the block
+// tracking knows, far pointers in the data whose target is not code, and
+// OMF publics in data segments. Jump tables, far-pointer operands and DOS
+// strings were recorded by annotate() as it resolved them. References whose
+// segment cannot be known are assumed and marked, or skipped when even an
+// assumption would be invention (unknown ES, stack). A reference landing
+// inside a decoded instruction is not data and is dropped: with an assumed
+// segment that is usually a wrong segment, not a variable in the code.
+void collect_data_refs(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r,
+                       const std::vector<uint8_t>& owned)
+{
+    // Strings found through different DOS calls can overlap (a string and
+    // a suffix of it): merge them into the earliest, longest one, and
+    // point references and operand labels at it with a +offset suffix
+    {
+        std::map<uint64_t, Analyzer::Str> merged;
+        for (const auto& [at, str] : r.strings) {
+            if (!merged.empty()) {
+                auto& [start, cur] = *merged.rbegin();
+                if (at < start + cur.len) {
+                    cur.len = std::max(cur.len, at + str.len - start);
+                    continue;
+                }
+            }
+            merged.emplace(at, str);
+        }
+        r.strings = std::move(merged);
+
+        for (auto it = r.data.begin(); it != r.data.end();) {
+            const auto sit = r.strings.upper_bound(it->first);
+            bool inside = false;
+            if (sit != r.strings.begin()) {
+                auto prev = std::prev(sit);
+                inside = it->first > prev->first &&
+                         it->first < prev->first + prev->second.len;
+                if (inside) {
+                    for (auto& x : it->second.xref) {
+                        x.istr += std::format("+{:#x}", it->first - prev->first);
+                        auto& dest = r.data[prev->first];
+                        dest.is_string = true;
+                        dest.str_len = prev->second.len;
+                        if (dest.seg == 0 && dest.off == 0) {
+                            dest.seg = prev->second.seg;
+                            dest.off = prev->second.off;
+                        }
+                        bool dup = false;
+                        for (const auto& y : dest.xref)
+                            dup = dup || (y.address == x.address && y.istr == x.istr &&
+                                          y.kind == x.kind && y.assumed == x.assumed);
+                        if (!dup)
+                            dest.xref.push_back(x);
+                    }
+                }
+            }
+            it = inside ? r.data.erase(it) : std::next(it);
+        }
+
+        for (auto& [addr, labels] : r.operand_labels)
+            for (auto& l : labels) {
+                const auto sit = r.strings.upper_bound(l.target);
+                if (sit == r.strings.begin())
+                    continue;
+                auto prev = std::prev(sit);
+                if (l.target > prev->first && l.target < prev->first + prev->second.len &&
+                    l.suffix.empty()) {
+                    l.suffix = std::format("+{:#x}", l.target - prev->first);
+                    l.target = prev->first;
+                }
+            }
+    }
+
+    const csh handle = d.handle;
+    const auto insn = d.make_insn();
+
+    Values values;
+    uint64_t expected = 0;
+    bool falls = false;
+
+    for (auto& [addr, in] : r.code) {
+        if (!falls || addr != expected || r.labels.contains(addr))
+            values.clear();
+
+        if (!decode(b, handle, addr, in.off, insn.get())) {
+            falls = false;
+            continue;
+        }
+
+        const Values before = values; // segment state at the instruction
+        track(values, *insn, addr, b, in.seg);
+        const Flow f = get_flow(handle, insn.get());
+        const cs_x86& x = insn->detail->x86;
+
+        // A fixup inside the instruction (NE import, OMF external) means
+        // its displacement/immediate is an addend, not an address
+        bool fixup_inside = false;
+        for (uint64_t i = addr + 1; i < addr + insn->size && !fixup_inside; ++i)
+            fixup_inside = b.import_name(i) != nullptr;
+
+        if (!fixup_inside) {
+            for (int i = 0; i < x.op_count; ++i) {
+                const cs_x86_op& op = x.operands[i];
+                if (op.type != X86_OP_MEM)
+                    continue;
+
+                const x86_op_mem& m = op.mem;
+                const int base = reg_index(m.base);
+                const int index = reg_index(m.index);
+                const bool direct = base < 0 && index < 0;
+                uint32_t off = static_cast<uint32_t>(m.disp) & 0xffff;
+                bool known = true;
+
+                // [bx+0x1234] with bx unknown may be an array base or a
+                // struct offset: only a known register places it
+                for (const int reg : {base, index}) {
+                    if (reg < 0)
+                        continue;
+                    if (!before.r[reg].known || before.r[reg].segment)
+                        known = false;
+                    else
+                        off = (off + before.r[reg].value) & 0xffff;
+                }
+                if (!known || m.base == X86_REG_SP || m.index == X86_REG_SP)
+                    continue;
+
+                const bool bp_based = m.base == X86_REG_BP || m.index == X86_REG_BP;
+                const Seg_res sr = data_segment(b, m.segment, before, in.seg, bp_based);
+                if (!sr.ok)
+                    continue;
+
+                const auto at = b.to_file(sr.seg, static_cast<uint16_t>(off));
+                if (!at || *at < b.image || owned[*at])
+                    continue;
+
+                Analyzer::Data_ref kind;
+                if (insn->id == X86_INS_LEA)
+                    kind = Analyzer::Data_ref::Address;
+                else if (f.call || f.branch || insn->id == X86_INS_LDS ||
+                         insn->id == X86_INS_LES)
+                    kind = Analyzer::Data_ref::Pointer;
+                else if ((op.access & CS_AC_READ) && (op.access & CS_AC_WRITE))
+                    kind = Analyzer::Data_ref::ReadWrite;
+                else if (op.access & CS_AC_WRITE)
+                    kind = Analyzer::Data_ref::Write;
+                else
+                    kind = Analyzer::Data_ref::Read;
+
+                const auto [target, suffix] = add_data_ref(
+                    r, *at, sr.seg, static_cast<uint16_t>(off),
+                    Analyzer::DataXRef{addr, in.seg, in.off, cs_insn_name(handle, insn->id),
+                                       kind, sr.assumed});
+                if (direct)
+                    add_operand_label(r, addr, i, static_cast<uint16_t>(m.disp), target, suffix);
+
+                // A base register loaded with an offset in this block
+                // (`mov bx, table` / `mov ax, [bx+2]`) is an address
+                // taken there: label that operand too. Only with a small
+                // displacement, so an index register loaded with a count
+                // (`mov bx, 2` / `mov ax, [bx+table]`) is not labelled.
+                if (!direct && (m.disp & 0xffff) < 0x100) {
+                    for (const int reg : {base, index}) {
+                        if (reg < 0)
+                            continue;
+                        const Value& v = before.r[reg];
+                        if (!v.set_at || v.segment)
+                            continue;
+                        const auto base_at = b.to_file(sr.seg, v.value);
+                        if (!base_at || *base_at < b.image || owned[*base_at])
+                            continue;
+                        const auto [base_target, base_suffix] = add_data_ref(
+                            r, *base_at, sr.seg, v.value,
+                            Analyzer::DataXRef{*v.set_at, in.seg,
+                                               static_cast<uint16_t>(in.off - (addr - *v.set_at)),
+                                               v.set_mnemonic, Analyzer::Data_ref::Address,
+                                               sr.assumed});
+                        add_operand_label(r, *v.set_at, v.set_op, v.value, base_target,
+                                          base_suffix);
+                    }
+                }
+            }
+        }
+
+        if (insn->id == X86_INS_INT || f.call) {
+            const Value ds = values.ds;
+            const Value es = values.es;
+            values.clear();
+            if (insn->id == X86_INS_INT) {
+                values.ds = ds;
+                values.es = es;
+            }
+        }
+
+        falls = !(f.uncond || f.ret || in.exit);
+        expected = addr + in.size;
+    }
+
+    // Far pointers in the data whose target turned out not to be code are
+    // references to data; code targets already carry a "far pointer" xref
+    for (const uint64_t file : b.far_reloc) {
+        if (file < b.image + 2)
+            continue;
+        const Loc target{read16(b, file), read16(b, file - 2)};
+        const auto to = b.to_file(target.seg, target.off);
+        if (!to || *to < b.image || owned[*to])
+            continue;
+        if (const auto label = r.labels.find(*to);
+            label != r.labels.end() && label->second.visited)
+            continue;
+
+        uint16_t xseg = 0;
+        uint16_t xoff = 0;
+        if (b.segmented()) {
+            uint64_t best = 0;
+            for (const Binary::SegView& s : b.segment_views())
+                if (file - 2 >= s.image_off && file - 2 < s.image_off + s.alloc &&
+                    s.image_off >= best) {
+                    best = s.image_off;
+                    xseg = s.seg_value;
+                    xoff = static_cast<uint16_t>(file - 2 - s.image_off);
+                }
+        } else {
+            const uint32_t linear = b.to_linear(file - 2);
+            xseg = static_cast<uint16_t>(linear >> 4);
+            xoff = static_cast<uint16_t>(linear & 0xf);
+        }
+        add_data_ref(r, *to, target.seg, target.off,
+                     Analyzer::DataXRef{file - 2, xseg, xoff, "far pointer",
+                                        Analyzer::Data_ref::Pointer, false});
+    }
+
+    // OMF publics in data segments are definitions, labelled with their
+    // name whether or not anything in the module refers to them
+    if (b.omf) {
+        for (const OmfPublic& p : b.omf->publics) {
+            if (p.code || p.off > 0xffff)
+                continue;
+            const auto at = b.to_file(p.seg, static_cast<uint16_t>(p.off));
+            if (!at || *at < b.image || owned[*at])
+                continue;
+            add_data_ref(r, *at, p.seg, static_cast<uint16_t>(p.off),
+                         Analyzer::DataXRef{*at, p.seg, static_cast<uint16_t>(p.off),
+                                            p.local ? "local public" : "public",
+                                            Analyzer::Data_ref::Address, false},
+                         p.name);
+        }
+    }
+
+    // Drop anything that landed in code or before the load image (a table
+    // or string recorded while the code was still growing, an assumed
+    // segment that was wrong), then count what is left
+    for (auto it = r.data.begin(); it != r.data.end();) {
+        if (it->first < b.image || owned[it->first])
+            it = r.data.erase(it);
+        else
+            ++it;
+    }
+
+    r.data_refs = 0;
+    for (auto& [addr, label] : r.data) {
+        std::ranges::sort(label.xref, {}, &Analyzer::DataXRef::address);
+        r.data_refs += label.xref.size();
+    }
+    for (auto& [addr, labels] : r.operand_labels)
+        std::ranges::sort(labels, {}, &Analyzer::Operand_label::operand);
 }
 
 } // namespace
@@ -1077,6 +1507,8 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
         label.visited = r.code.contains(addr);
         std::ranges::sort(label.xref, {}, &Analyzer::XRef::address);
     }
+
+    collect_data_refs(b, d, r, owned);
 
     return r;
 }

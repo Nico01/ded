@@ -31,6 +31,17 @@ and PowerBASIC startups are recognised, with the memory model and a
 `main` label when the startup calls main in the usual way. Nothing is
 reported when no signature matches.
 
+Data locations the code refers to are labelled in the listing
+(`data_...`, `str_...` for recognised strings, the public name for OMF
+data publics) with their cross-references: who reads, writes or takes
+the address of each one, jump tables and far pointers included.
+Operands referring to labelled data print the label instead of the raw
+number, in every syntax. A reference whose segment is not known is
+assumed (the code segment, or the NE automatic data segment / OMF
+DGROUP) and marked `DS assumed` in its cross-reference; references
+that cannot be placed at all (unknown ES, stack) are skipped. `-v`
+reports how many data labels and references were found.
+
 ```
 Usage: ded <option> -f <file>
 Options:

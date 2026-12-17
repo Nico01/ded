@@ -109,12 +109,20 @@ void check_relocs(const Unpacked& u, const char* who)
 // declared in the MZ header, and at the end of the file when there is
 // no overlay. Any byte past that point, zero or not, is therefore
 // reported rather than silently dropped. `packed_end` is one past the
-// last packed byte.
-std::string overlay_note(size_t packed_end, size_t file_size)
+// last packed byte. The one exception is a nested level (see
+// try_unpack): the inner program's load image comes out of the outer
+// decompression paragraph-padded, so up to 15 zero bytes past the
+// inner packed structure are that padding, not an overlay.
+std::string overlay_note(const std::vector<uint8_t>& data, size_t packed_end,
+                         bool nested)
 {
-    if (packed_end >= file_size)
+    if (packed_end >= data.size())
         return {};
-    const size_t overlay = file_size - packed_end;
+    const size_t overlay = data.size() - packed_end;
+    if (nested && overlay < 16 &&
+        std::all_of(data.begin() + packed_end, data.end(),
+                    [](uint8_t b) { return b == 0; }))
+        return {};
     return std::format(", {} overlay byte{} not analysed", overlay,
                        overlay == 1 ? "" : "s");
 }
@@ -187,7 +195,7 @@ constexpr uint8_t lzexe_stub90_tail[] = {
 };
 
 std::optional<Unpacked> try_lzexe(const std::vector<uint8_t>& data, size_t image,
-                                  uint16_t cs, uint16_t ip)
+                                  uint16_t cs, uint16_t ip, bool nested)
 {
     if (data.size() < 0x20)
         return std::nullopt;
@@ -228,8 +236,17 @@ std::optional<Unpacked> try_lzexe(const std::vector<uint8_t>& data, size_t image
         const size_t declared = rd16(data, 2) == 0
             ? static_cast<size_t>(rd16(data, 4)) * 512
             : static_cast<size_t>(rd16(data, 4) - 1) * 512 + rd16(data, 2);
+        // At a nested level the declared size is the paragraph-padded
+        // inner load image (see try_unpack), so it may run up to 15
+        // zero bytes past the end of the stub.
+        const bool size_ok = declared == stub + stub_size ||
+            (nested && declared > stub + stub_size &&
+             declared < stub + stub_size + 16 &&
+             std::all_of(data.begin() + stub + stub_size,
+                         data.begin() + declared,
+                         [](uint8_t b) { return b == 0; }));
         if (compressed_paragraphs != cs || stub_size < reloc_offset ||
-            stub + stub_size > data.size() || declared != stub + stub_size ||
+            stub + stub_size > data.size() || !size_ok ||
             rd16(data, 0x0e) != static_cast<uint16_t>(
                 cs + grow + (stub_size + 15) / 16))
             return std::nullopt;
@@ -239,7 +256,7 @@ std::optional<Unpacked> try_lzexe(const std::vector<uint8_t>& data, size_t image
     }
 
     const std::string who = (v91 ? "LZEXE 0.91" : "LZEXE 0.90") +
-        std::string{scrubbed
+        std::string{scrubbed && !nested
                         ? " (signature missing, detected from the decompressor stub)"
                         : ""};
     const size_t hdr_size = v91 ? 14 : 18;
@@ -335,7 +352,7 @@ std::optional<Unpacked> try_lzexe(const std::vector<uint8_t>& data, size_t image
     // covers the signature-less path above, whose checks already pin
     // the declared MZ size to the end of the stub while allowing the
     // file itself to be longer.
-    u.description += overlay_note(std::max(stub + stub_size, pos), data.size());
+    u.description += overlay_note(data, std::max(stub + stub_size, pos), nested);
     return u;
 }
 
@@ -448,7 +465,7 @@ bool pklite_descriptor_consistent(unsigned major, unsigned minor, int era)
 }
 
 std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t image,
-                                   uint16_t header_paragraphs)
+                                   uint16_t header_paragraphs, bool nested)
 {
     if (data.size() < 0x24)
         return std::nullopt;
@@ -493,7 +510,7 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
         ? std::format("PKLITE {}.{:02}", major, minor)
         : "PKLITE";
     const std::string who = version +
-        (scrubbed ? (descriptor_known
+        (scrubbed && !nested ? (descriptor_known
                          ? " (copyright missing, detected from the decompressor stub)"
                          : " (copyright and version descriptor missing, "
                            "detected from the decompressor stub)")
@@ -550,7 +567,7 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
         Unpacked u;
         u.description = version + (extra ? ", extra" : "") +
                         (large ? ", large" : ", small") +
-                        (scrubbed ? (descriptor_known
+                        (scrubbed && !nested ? (descriptor_known
                                          ? " (copyright missing, detected from "
                                            "the decompressor stub)"
                                          : " (copyright and version descriptor "
@@ -625,11 +642,17 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
         u.sp = rd16(data, pos + 2);
         u.cs = rd16(data, pos + 4);
         u.ip = rd16(data, pos + 6);
+        // At a nested level the footer may be followed by up to 15
+        // zero bytes of paragraph padding (see try_unpack).
+        const bool padding = nested && pos + 8 < data.size() &&
+            data.size() - (pos + 8) < 16 &&
+            std::all_of(data.begin() + pos + 8, data.end(),
+                        [](uint8_t b) { return b == 0; });
         if (require_exact_end && pos + 8 != data.size() &&
-            pos + 8 != declared_size)
+            pos + 8 != declared_size && !padding)
             fail(who + ": trailing data after the PKLITE footer");
         check_relocs(u, who.c_str());
-        u.description += overlay_note(pos + 8, data.size());
+        u.description += overlay_note(data, pos + 8, nested);
         return u;
     };
 
@@ -711,22 +734,375 @@ std::optional<Unpacked> try_pklite(const std::vector<uint8_t>& data, size_t imag
     fail(who + ": cannot locate the compressed data");
 }
 
-} // namespace
+// -------------------------------------------------------------- EXEPACK ---
 
-std::optional<Unpacked> try_unpack(const std::vector<uint8_t>& data)
+// Microsoft EXEPACK (LINK /EXEPACK, or the standalone EXEPACK.EXE) does
+// not put its header at a fixed file offset: the packed data comes
+// first in the load image, then a small variable block, then the
+// decompressor stub, its "Packed file is corrupt" message and the
+// packed relocation table. The MZ entry point is the stub, and the
+// variable block immediately precedes it, so the MZ IP field is the
+// size of the variable block: 16 or 18 bytes in the common variants
+// (the 16-byte form has no skip_len), 20 in one known Microsoft
+// LINK.EXE/LIB.EXE variant with an extra zero word. The block ends
+// with the signature "RB" (Reuben Borman), which together with the IP
+// value identifies the format; the remaining fields are read from the
+// end of the block so all three sizes parse the same way:
+//
+//   +0  real IP, +2 real CS, +4 mem_start (zero in the file),
+//   +6  exepack_size: variable block + stub + message + relocation
+//       table, in bytes,
+//   then, from the end: "RB", skip_len (absent in the 16-byte form,
+//       where it is 1), dest_len, real SS, real SP. dest_len is the
+//       unpacked size in paragraphs plus skip_len-1: the stub sets
+//       its source segment to the variable block's segment minus
+//       skip_len and its destination segment to mem_start+dest_len
+//       minus skip_len, both at offset 15, so the stream ends
+//       skip_len-1 paragraphs before the variable block and the
+//       unpacked image is dest_len-(skip_len-1) paragraphs. skip_len
+//       above 1 is rare (the packer uses it when the packed and
+//       unpacked sizes are close, so in-place decompression cannot
+//       overwrite the stream before reading it), but genuine: a
+//       fresh EXEPACK 4.06 packing of Zortech MAKE.EXE has
+//       skip_len 2.
+//
+// The packed stream is read backwards from just before the variable
+// block (skip_len-1 paragraphs of gap may intervene): 0xff padding to a
+// paragraph boundary, then commands, each a marker byte 0xb0/0xb1 (fill
+// run) or 0xb2/0xb3 (literal run) preceded in the file by a length word
+// and, for a fill, the fill byte; the low bit of the marker marks the
+// last command. Decompression also runs backwards, onto the packed
+// image itself: when the last command is done, the bytes before the
+// source and destination positions are the uncompressed prefix of the
+// program, already in place, so the two remaining counts must agree
+// exactly. The relocation table is 16 groups, one per 64K frame, each
+// a count word followed by that many offset words. Its start is not
+// stored anywhere (it depends on the stub variant), so it is located
+// by exact-end validation: the start whose 16 groups end exactly at
+// the end of the packed structure, with every relocation inside the
+// unpacked image. That is unique in every genuine sample; the error
+// message and the stub epilogue that precedes it are used only to
+// break a tie, so a translated or erased message does not matter.
+// One genuine exception to "inside the image": a program whose MZ
+// relocation table points outside its declared load image (the
+// Microsoft C 5.0 sample LIFE.EXE, whose relocations reach into the
+// CodeView debug data EXEPACK omits) keeps those relocations in the
+// packed table. They are inert -- the stub adds the load segment to
+// memory past the image -- so if no start validates with every
+// relocation inside, a start validating on exact end alone is
+// accepted, the outside relocations are dropped, and the banner
+// says how many.
+//
+// Without the "RB" signature the file is accepted only if the whole
+// structure validates exactly (layout, stream, prefix agreement,
+// unique relocation table, declared MZ size ending at the packed
+// structure or at the end of the file), and is reported as detected
+// structurally. An ordinary executable does not satisfy this.
+Unpacked exepack_decode(const std::vector<uint8_t>& data, size_t image,
+                        uint16_t cs, uint16_t ip, bool scrubbed, bool nested)
+{
+    const std::string who = "EXEPACK" +
+        std::string{scrubbed && !nested
+                        ? " (signature missing, detected from the decompressor stub)"
+                        : ""};
+    const size_t entry = image + static_cast<size_t>(cs) * 16 + ip;
+    const size_t vars = entry - ip;
+    const uint16_t exepack_size = rd16(data, vars + 6);
+    const size_t packed_end_of_file = vars + exepack_size;
+    const uint16_t skip_len = ip >= 18 ? rd16(data, vars + ip - 4) : 1;
+    // dest_len, real SS and real SP sit just before skip_len (or
+    // before "RB" in the 16-byte form, which has no skip_len).
+    const size_t tail = vars + ip - (ip >= 18 ? 4 : 2);
+    const size_t dest_len = static_cast<size_t>(rd16(data, tail - 2)) * 16;
+    const size_t skip_bytes = static_cast<size_t>(skip_len - 1) * 16;
+
+    Unpacked u;
+    u.ip = rd16(data, vars);
+    u.cs = rd16(data, vars + 2);
+    u.ss = rd16(data, tail - 4);
+    u.sp = rd16(data, tail - 6);
+    if (skip_len == 0 || dest_len <= skip_bytes ||
+        dest_len - skip_bytes > max_image ||
+        packed_end_of_file > data.size() || vars < image ||
+        skip_bytes >= vars - image)
+        fail(who + ": header fields are implausible");
+    const size_t image_len = dest_len - skip_bytes;
+    const size_t packed_end = vars - skip_bytes;
+
+    // Decompress backwards. src and dst are one-past-the-end positions.
+    u.image.assign(image_len, 0);
+    size_t src = packed_end;
+    while (src > image && data[src - 1] == 0xff)
+        --src; // paragraph padding after the last command
+    size_t dst = image_len;
+    for (;;) {
+        if (src <= image)
+            fail(who + ": compressed stream is truncated");
+        const uint8_t command = data[--src];
+        if ((command & 0xfe) != 0xb0 && (command & 0xfe) != 0xb2)
+            fail(std::format("{}: invalid command byte {:#04x} in compressed stream",
+                             who, command));
+        if (src < image + 2)
+            fail(who + ": compressed stream is truncated");
+        const size_t length = (static_cast<size_t>(data[src - 1]) << 8) | data[src - 2];
+        src -= 2;
+        if (length > dst)
+            fail(who + ": compressed stream overruns the unpacked image");
+        if ((command & 0xfe) == 0xb0) {
+            if (src <= image)
+                fail(who + ": compressed stream is truncated");
+            const uint8_t fill = data[--src];
+            dst -= length;
+            std::fill_n(u.image.begin() + dst, length, fill);
+        } else {
+            if (length > src - image)
+                fail(who + ": compressed stream is truncated");
+            src -= length;
+            dst -= length;
+            std::copy_n(data.begin() + src, length, u.image.begin() + dst);
+        }
+        if (command & 1)
+            break;
+    }
+    // The uncompressed prefix is already in place at the start of the
+    // load image; source and destination must have the same amount of
+    // it left.
+    if (src - image != dst)
+        fail(who + ": compressed stream does not end at the start of the image");
+    std::copy_n(data.begin() + image, dst, u.image.begin());
+
+    // Locate the relocation table by exact-end validation (see above):
+    // first requiring every relocation inside the image, then, only
+    // if that finds nothing, on exact end alone.
+    auto find_candidates = [&](bool strict) {
+        std::vector<size_t> found;
+        for (size_t start = entry; start + 32 <= packed_end_of_file; ++start) {
+            size_t pos = start;
+            bool ok = true;
+            for (uint64_t frame = 0; ok && frame < 16; ++frame) {
+                if (pos + 2 > packed_end_of_file)
+                    ok = false;
+                else {
+                    const uint16_t count = rd16(data, pos);
+                    pos += 2;
+                    if (pos + static_cast<size_t>(count) * 2 > packed_end_of_file)
+                        ok = false;
+                    else
+                        for (uint16_t i = 0; ok && i < count; ++i, pos += 2)
+                            ok = !strict ||
+                                 frame * 0x10000 + rd16(data, pos) + 2 <= image_len;
+                }
+            }
+            if (ok && pos == packed_end_of_file)
+                found.push_back(start);
+        }
+        return found;
+    };
+    std::vector<size_t> candidates = find_candidates(true);
+    if (candidates.empty())
+        candidates = find_candidates(false);
+    if (candidates.empty())
+        fail(who + ": relocation table not found");
+    size_t reloc_start = candidates.front();
+    if (candidates.size() > 1) {
+        // Tie-break with the error message, or the epilogue byte
+        // sequence that precedes it in every known stub variant: the
+        // table starts right after the 22-byte message.
+        static constexpr char message[] = "Packed file is corrupt";
+        static constexpr uint8_t epilog[] = {0xcd, 0x21, 0xb8, 0xff, 0x4c, 0xcd, 0x21};
+        size_t hint = 0;
+        for (size_t i = entry; i + sizeof(message) - 1 <= packed_end_of_file; ++i)
+            if (std::memcmp(&data[i], message, sizeof(message) - 1) == 0)
+                hint = i + sizeof(message) - 1;
+        if (hint == 0)
+            for (size_t i = entry; i + sizeof(epilog) <= packed_end_of_file; ++i)
+                if (std::memcmp(&data[i], epilog, sizeof(epilog)) == 0)
+                    hint = i + sizeof(epilog) + 22;
+        if (std::count(candidates.begin(), candidates.end(), hint) != 1)
+            fail(who + ": relocation table location is ambiguous");
+        reloc_start = hint;
+    }
+    size_t pos = reloc_start;
+    size_t outside = 0;
+    for (uint64_t frame = 0; frame < 16; ++frame) {
+        const uint16_t count = rd16(data, pos);
+        pos += 2;
+        for (uint16_t i = 0; i < count; ++i, pos += 2) {
+            const uint64_t reloc = frame * 0x10000 + rd16(data, pos);
+            if (reloc + 2 <= image_len)
+                u.reloc.insert(reloc);
+            else
+                ++outside;
+        }
+    }
+
+    check_relocs(u, who.c_str());
+    u.description = std::format("EXEPACK ({}-byte decompressor stub){}",
+                                reloc_start - entry,
+                                scrubbed && !nested
+                                    ? " (signature missing, detected from "
+                                      "the decompressor stub)"
+                                    : "");
+    if (outside)
+        u.description += std::format(
+            ", {} relocation{} outside the unpacked image ignored",
+            outside, outside == 1 ? "" : "s");
+    u.description += overlay_note(data, packed_end_of_file, nested);
+    return u;
+}
+
+std::optional<Unpacked> try_exepack(const std::vector<uint8_t>& data, size_t image,
+                                    uint16_t cs, uint16_t ip, bool nested)
+{
+    if (ip != 16 && ip != 18 && ip != 20)
+        return std::nullopt;
+    const size_t entry = image + static_cast<size_t>(cs) * 16 + ip;
+    if (entry > data.size() || entry < ip || entry - ip < image)
+        return std::nullopt;
+    const bool signature = std::memcmp(&data[entry - 2], "RB", 2) == 0;
+    if (signature) {
+        // "RB" before an entry point 16/18/20 bytes into its segment is
+        // the documented identification; still require the layout to
+        // be sane before committing, so an ordinary executable that
+        // happens to have those bytes is analysed as-is. A file that
+        // passes and then fails to decode is a corrupt EXEPACK file
+        // and is reported, never silently analysed as its stub.
+        const size_t vars = entry - ip;
+        const uint16_t exepack_size = rd16(data, vars + 6);
+        if (rd16(data, 6) != 0 || exepack_size < ip + 200)
+            return std::nullopt;
+        if (vars + exepack_size > data.size())
+            fail("EXEPACK: packed file is truncated");
+        return exepack_decode(data, image, cs, ip, false, nested);
+    }
+    // No signature: trial-decode, accepting only an exact structural
+    // match (see exepack_decode), with the packed file's usual MZ
+    // fields and the declared size ending at the packed structure or
+    // at the end of the file (an overlay the header does or does not
+    // declare). Anything else is simply not EXEPACK.
+    if (rd16(data, 6) != 0 || rd16(data, 0x10) != 0x80)
+        return std::nullopt;
+    const size_t declared = rd16(data, 2) == 0
+        ? static_cast<size_t>(rd16(data, 4)) * 512
+        : static_cast<size_t>(rd16(data, 4) - 1) * 512 + rd16(data, 2);
+    try {
+        Unpacked u = exepack_decode(data, image, cs, ip, true, nested);
+        const size_t packed_end = entry - ip + rd16(data, entry - ip + 6);
+        if (declared != packed_end && declared != data.size())
+            return std::nullopt;
+        return u;
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+}
+
+// One level of unpacking. `nested` is set for levels past the first
+// (see try_unpack): the inner program's MZ header is synthesised
+// there, so the header signatures LZEXE and PKLITE put in it are
+// gone and those formats are recognised structurally, exactly as
+// for a scrubbed file, but without reporting the signature as
+// missing -- at a nested level its absence is expected, not
+// scrubbing. The entry point, stack and relocation count in the
+// synthesised header are the outer level's restored values, which
+// are the inner program's own, so the structural checks that use
+// them (LZEXE's initial SS, PKLITE's fixed entry point and single
+// relocation, EXEPACK's zero relocations and SP of 128) remain
+// genuine evidence.
+std::optional<Unpacked> unpack_once(const std::vector<uint8_t>& data, bool nested)
 {
     if (data.size() < 0x20 || data[0] != 'M' || data[1] != 'Z')
         return std::nullopt;
     const uint16_t header_paragraphs = rd16(data, 8);
-    const uint16_t ss = rd16(data, 0x0e);
     const uint16_t ip = rd16(data, 0x14);
     const uint16_t cs = rd16(data, 0x16);
-    (void)ss;
     const size_t image = static_cast<size_t>(header_paragraphs) * 16;
     if (image >= data.size())
         return std::nullopt;
 
-    if (auto u = try_lzexe(data, image, cs, ip))
-        return u;
-    return try_pklite(data, image, header_paragraphs);
+    try {
+        if (auto u = try_lzexe(data, image, cs, ip, nested))
+            return u;
+        if (auto u = try_pklite(data, image, header_paragraphs, nested))
+            return u;
+    } catch (const std::runtime_error&) {
+        // EXEPACK keeps the bytes at 0x1c.. of the header it was
+        // given, so an EXEPACK-packed LZEXE or PKLITE file still
+        // carries the inner packer's signature there (genuine
+        // EXEPACK 4.06 does pack some LZEXE files; the Zortech
+        // FG samples are an example). That signature is not the
+        // outer format: if the file is a valid EXEPACK file, that
+        // is the outer level and the signature's format is the
+        // inner one, found by the recursion in try_unpack. Only
+        // if it is not EXEPACK either is the original error --
+        // a corrupt file of the signed format -- reported.
+        if (auto u = try_exepack(data, image, cs, ip, nested))
+            return u;
+        throw;
+    }
+    return try_exepack(data, image, cs, ip, nested);
+}
+
+} // namespace
+
+std::optional<Unpacked> try_unpack(const std::vector<uint8_t>& data)
+{
+    auto u = unpack_once(data, false);
+    if (!u)
+        return std::nullopt;
+
+    // A packed program may itself be packed: EXEPACK over LZEXE is
+    // produced by the genuine packer (above), and the other orders
+    // are constructible the same way, so follow the chain. The
+    // inner program's load image is what the outer level restored;
+    // its MZ header is not part of that image, so synthesise the
+    // 2-paragraph header the structural detectors expect, carrying
+    // the restored entry point, stack and relocation count. Each
+    // level then has to validate exactly as a scrubbed file does
+    // (stub bytes, stream ending exactly at the stub or footer,
+    // relocation table ending exactly, entry and relocations
+    // inside the image), with up to 15 zero bytes of paragraph
+    // padding allowed past the inner packed structure, since the
+    // outer image is paragraph-padded. A level that does not
+    // validate is the original program and ends the chain; a level
+    // that is recognised but corrupt or unsupported is reported,
+    // as at the top level, rather than silently analysing its
+    // stub. Four levels is far past anything genuine and bounds
+    // the work on a crafted file.
+    auto synthesise = [](const Unpacked& level) {
+        std::vector<uint8_t> inner(0x20, 0);
+        inner[0] = 'M';
+        inner[1] = 'Z';
+        const size_t total = 0x20 + level.image.size();
+        auto put16 = [&inner](size_t pos, uint16_t value) {
+            inner[pos] = static_cast<uint8_t>(value);
+            inner[pos + 1] = static_cast<uint8_t>(value >> 8);
+        };
+        put16(2, static_cast<uint16_t>(total % 512));
+        put16(4, static_cast<uint16_t>((total + 511) / 512));
+        put16(6, static_cast<uint16_t>(std::min<size_t>(level.reloc.size(), 0xffff)));
+        put16(8, 2); // header paragraphs
+        put16(0x0e, level.ss);
+        put16(0x10, level.sp);
+        put16(0x14, level.ip);
+        put16(0x16, level.cs);
+        put16(0x18, 0x1c); // relocation table offset
+        inner.insert(inner.end(), level.image.begin(), level.image.end());
+        return inner;
+    };
+    for (int level = 1; level < 4; ++level) {
+        auto next = unpack_once(synthesise(*u), true);
+        if (!next)
+            return u;
+        next->description = u->description + ", then " + next->description;
+        u = std::move(next);
+    }
+    // Four levels followed; say so if there is a fifth, rather than
+    // presenting the fourth level's stub as the original program.
+    try {
+        if (unpack_once(synthesise(*u), true))
+            u->description += ", further packing not followed";
+    } catch (const std::runtime_error&) {
+        u->description += ", further packing not followed";
+    }
+    return u;
 }

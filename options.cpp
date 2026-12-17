@@ -65,7 +65,7 @@ Options::Options(int argc, char *argv[])
         "\n\t-s    specifies instructions syntax (att, intel, masm) - default is 'intel'\n\n"
         "\n\t-f    input file\n"
         "\t-U, --no-unpack\n"
-        "\t      do not decompress LZEXE/PKLITE-packed executables, and\n"
+        "\t      do not decompress LZEXE/PKLITE/EXEPACK-packed executables, and\n"
         "\t      analyse the DOS stub of an NE (16-bit Windows/OS/2) file,\n"
         "\t      or the raw records of an OMF object module/library\n\n"
         "\n\tNote:"

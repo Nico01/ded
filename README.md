@@ -14,6 +14,13 @@ at the call site, and in a library an external satisfied by another member
 resolves to it. `-h` shows modules, segments, groups, publics and
 externs. `-U` (or an explicit `-e`) analyses the raw records.
 
+Executables packed with LZEXE, PKLITE or Microsoft EXEPACK are
+decompressed in memory and analysed as the original program, with its
+entry point, stack and relocations restored; nested packing (one
+packer over another) is followed level by level. The banner names
+the packer chain and any overlay bytes past a packed structure.
+`-U` (or an explicit `-e`) analyses the packed file as given.
+
 The compiler that produced the file is identified from the startup
 code at the entry point (the c0/crt0 sequence every program from that
 compiler starts with), refined by the runtime banner string and, for
@@ -36,7 +43,7 @@ Options:
     -s    specifies instructions syntax (att, intel, masm) - default is 'intel'
     -f    input file
     -U, --no-unpack
-          do not decompress LZEXE/PKLITE-packed executables, and
+          do not decompress LZEXE/PKLITE/EXEPACK-packed executables, and
           analyse the DOS stub of an NE (16-bit Windows/OS/2) file,
           or the raw records of an OMF object module/library
 

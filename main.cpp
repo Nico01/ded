@@ -69,6 +69,7 @@ int main(int argc, char *argv[])
         const Binary bin{opts};
 
         const size_t file_size = bin.ne ? bin.ne_file_size
+                               : bin.omf ? bin.omf_file_size
                                : bin.packed.empty() ? bin.fsize() : bin.packed_size;
         err(";File {}\t Size {} ({:#x}) bytes\n\n", opts.filename, file_size, file_size);
 
@@ -77,6 +78,13 @@ int main(int argc, char *argv[])
                 "not the DOS stub\n\n",
                 bin.ne->description, bin.ne->segments.size(), bin.fsize(),
                 bin.entry_seg, bin.entry_off);
+        else if (bin.omf)
+            err(";{}: analysing {} module{}, {} segment{} ({} bytes, entry "
+                "{:04x}:{:04x}), fixups applied, not the raw records\n\n",
+                bin.omf->description, bin.omf->modules.size(),
+                bin.omf->modules.size() == 1 ? "" : "s", bin.omf->segments.size(),
+                bin.omf->segments.size() == 1 ? "" : "s",
+                bin.fsize(), bin.entry_seg, bin.entry_off);
         else if (!bin.packed.empty())
             err(";Packed with {}: analysing the decompressed image "
                 "({} bytes, entry {:04x}:{:04x}), not the packed file\n\n",

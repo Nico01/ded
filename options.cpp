@@ -66,7 +66,8 @@ Options::Options(int argc, char *argv[])
         "\n\t-f    input file\n"
         "\t-U, --no-unpack\n"
         "\t      do not decompress LZEXE/PKLITE-packed executables, and\n"
-        "\t      analyse the DOS stub of an NE (16-bit Windows/OS/2) file\n\n"
+        "\t      analyse the DOS stub of an NE (16-bit Windows/OS/2) file,\n"
+        "\t      or the raw records of an OMF object module/library\n\n"
         "\n\tNote:"
         "\n\tif no flags are given the input file is treated as a headerless 16 bits\n"
         "\texecutable (.COM) and the linear sweep algorithm is used.\n\n",

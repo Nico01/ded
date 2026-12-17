@@ -7,6 +7,13 @@ are entry points, imported functions are named at call sites, and `-h`
 shows segments, imports and exports. `-U` (or an explicit `-e`) analyses
 the file as given. PE/LE/LX files are reported as unsupported.
 
+OMF object modules (`.obj`) and libraries (`.lib`) are recognised with or
+without `-m`: segments are laid out in memory and fixups applied, publics
+in code segments are entry points, calls to unresolved externals are named
+at the call site, and in a library an external satisfied by another member
+resolves to it. `-h` shows modules, segments, groups, publics and
+externs. `-U` (or an explicit `-e`) analyses the raw records.
+
 ```
 Usage: ded <option> -f <file>
 Options:
@@ -20,7 +27,8 @@ Options:
     -f    input file
     -U, --no-unpack
           do not decompress LZEXE/PKLITE-packed executables, and
-          analyse the DOS stub of an NE (16-bit Windows/OS/2) file
+          analyse the DOS stub of an NE (16-bit Windows/OS/2) file,
+          or the raw records of an OMF object module/library
 
 Note:
     if no flags are given the input file is treated as a headerless 16 bits

@@ -6,6 +6,7 @@
 
 #include "binary.h"
 #include "ne.h"
+#include "omf.h"
 #include "unpack.h"
 #include "utils.h"
 
@@ -40,7 +41,25 @@ Binary::Binary(const Options& o)
     : type{o.mz ? Bin_type::Exe : Bin_type::Com}
     , data{read_file(o.filename)}
 {
-    if (o.mz) {
+    // An OMF object module is neither MZ nor COM, so it is recognised
+    // with or without -m. -U or an explicit -e analyses the raw records.
+    if (!o.no_unpack && !o.entry) {
+        if (auto om = try_load_omf(data)) {
+            omf = std::move(om->info);
+            omf_file_size = fsize();
+            data = std::move(om->image);
+            reloc = std::move(om->reloc);
+            far_reloc = std::move(om->far_reloc);
+            header.cs = om->cs;
+            header.ip = om->ip;
+            header.ss = 0;
+            header.sp = 0;
+            header.num_relocs = static_cast<uint16_t>(reloc.size());
+            type = Bin_type::Exe;
+        }
+    }
+
+    if (o.mz && !omf) {
         if (fsize() < sizeof(MzHeader))
             throw std::runtime_error{std::format("{}: File too small for a DOS MZ header", o.filename)};
 
@@ -82,14 +101,14 @@ Binary::Binary(const Options& o)
     set_entry(o); // sets image and org, which relocate() needs
     set_exe_size(o);
 
-    if (o.mz && header.num_relocs && packed.empty() && !ne)
+    if (o.mz && header.num_relocs && packed.empty() && !ne && !omf)
         relocate();
 
     // For DOS every relocated word may be the segment half of a far pointer
-    if (!ne)
+    if (!ne && !omf)
         far_reloc = reloc;
 
-    if (o.mz && o.hdr)
+    if ((o.mz || omf) && o.hdr)
         disp_header();
 }
 
@@ -98,9 +117,9 @@ void Binary::set_entry(const Options& o)
     image = 0;
     org = 0x100; // a .COM is loaded after the PSP
 
-    if (o.mz) {
-        // A decompressed or NE load image has no header in front of it
-        image = (packed.empty() && !ne) ? static_cast<uint64_t>(header.header_paragraphs) * 16 : 0;
+    if (o.mz || omf) {
+        // A decompressed, NE or OMF load image has no header in front of it
+        image = (packed.empty() && !ne && !omf) ? static_cast<uint64_t>(header.header_paragraphs) * 16 : 0;
         org = 0;
 
         if (image >= fsize())
@@ -126,7 +145,7 @@ void Binary::set_entry(const Options& o)
 
         entry_seg = static_cast<uint16_t>(base >> 4);
         entry_off = static_cast<uint16_t>(linear - base);
-    } else if (o.mz) {
+    } else if (o.mz || omf) {
         entry_seg = header.cs;
         entry_off = header.ip;
 
@@ -148,6 +167,16 @@ void Binary::set_entry(const Options& o)
 
 std::optional<uint64_t> Binary::to_file(uint16_t seg, uint16_t off) const
 {
+    if (omf) {
+        // Segment values are OMF segment indexes (absolute segments keep
+        // their frame number); the first segment's addressable range
+        // extends over its group, so DS:offset reaches later members.
+        for (const OmfSegment& s : omf->segments)
+            if (s.seg_value == seg && off < s.addr_alloc)
+                return s.image_off + off;
+        return std::nullopt;
+    }
+
     if (ne) {
         // Segment values are NE segment numbers, not paragraphs: the image
         // is the segments concatenated, however large the total is.
@@ -180,9 +209,62 @@ std::string Binary::addr_str(uint16_t seg, uint16_t off) const
     return std::format("{:04x}:{:04x}", seg, off);
 }
 
+std::vector<Binary::SegView> Binary::segment_views() const
+{
+    std::vector<SegView> views;
+    if (ne) {
+        for (const NeSegment& s : ne->segments)
+            views.push_back({s.number, static_cast<uint16_t>(s.number), s.image_off,
+                             s.file_len, s.alloc, s.code, ""});
+    } else if (omf) {
+        for (const OmfSegment& s : omf->segments)
+            views.push_back({s.number, s.seg_value, s.image_off, s.file_len, s.alloc,
+                             s.code,
+                             s.class_name.empty() ? s.name
+                                                  : s.name + " " + s.class_name});
+    }
+    return views;
+}
+
+std::vector<Binary::SeedEntry> Binary::seed_entries() const
+{
+    std::vector<SeedEntry> entries;
+    if (ne) {
+        for (const NeEntryPoint& e : ne->entries)
+            entries.push_back({e.seg, e.off, e.name,
+                               std::format("{} ordinal {}",
+                                           e.exported ? "export" : "entry",
+                                           e.ordinal)});
+    } else if (omf) {
+        for (const OmfPublic& p : omf->publics)
+            if (p.code && p.off <= 0xffff)
+                entries.push_back({p.seg, static_cast<uint16_t>(p.off), p.name,
+                                   p.local ? "local public" : "public"});
+    }
+    return entries;
+}
+
+std::optional<uint16_t> Binary::data_seg() const
+{
+    if (ne && ne->autodata > 0)
+        return static_cast<uint16_t>(ne->autodata);
+    if (omf && omf->dgroup_seg > 0)
+        return static_cast<uint16_t>(omf->dgroup_seg);
+    return std::nullopt;
+}
+
+const std::string *Binary::import_name(uint64_t image_off) const
+{
+    const auto *map = ne ? &ne->import_at : omf ? &omf->import_at : nullptr;
+    if (!map)
+        return nullptr;
+    const auto it = map->find(image_off);
+    return it == map->end() ? nullptr : &it->second;
+}
+
 void Binary::set_exe_size(const Options& o)
 {
-    if (!o.mz || !packed.empty() || ne) {
+    if (!o.mz || !packed.empty() || ne || omf) {
         size = fsize();
         return;
     }
@@ -224,6 +306,54 @@ void Binary::relocate()
 
 void Binary::disp_header() const
 {
+    if (omf) {
+        err("{} header:\n"
+            "Modules                         {}\n"
+            "Entry point (segment:offset)    {:04x}:{:04x}\n"
+            "Fixups                          {} ({} backpatch{}, {} extern{} "
+            "resolved from other modules)\n\n",
+            omf->description, omf->modules.size(), header.cs, header.ip,
+            omf->fixup_count, omf->bakpat_count,
+            omf->bakpat_count == 1 ? "" : "es", omf->resolved_externs,
+            omf->resolved_externs == 1 ? "" : "s");
+        for (const std::string& m : omf->modules)
+            err("\tmodule {}\n", m);
+
+        err("\nSegments:\n\t#\tname\t\tclass\t\ttype\tfile bytes\talloc\talign\tcombine\n");
+        for (const OmfSegment& s : omf->segments)
+            err("\t{}\t{}\t\t{}\t\t{}\t{}\t\t{}\t{}\t{}{}\n", s.number, s.name,
+                s.class_name, s.code ? "code" : "data", s.file_len, s.alloc, s.align,
+                s.combine, s.use32 ? " use32" : "");
+
+        if (!omf->groups.empty()) {
+            err("\nGroups:\n");
+            for (const OmfGroup& g : omf->groups) {
+                err("\t{}:", g.name);
+                for (const int member : g.members)
+                    err(" {}", member);
+                err("\n");
+            }
+        }
+
+        if (!omf->publics.empty()) {
+            err("\nPublics:\n");
+            for (const OmfPublic& p : omf->publics)
+                err("\t{:04x}:{:04x} {}{}\n", p.seg, p.off, p.name,
+                    p.local ? " (local)" : "");
+        }
+
+        if (!omf->externs.empty()) {
+            err("\nUnresolved externs:\n");
+            for (const std::string& e : omf->externs)
+                err("\t{}\n", e);
+        }
+
+        for (const std::string& w : omf->warnings)
+            err("Warning: {}\n", w);
+        err("\n");
+        return;
+    }
+
     if (ne) {
         err("{} header:\n"
             "Module                          {}\n"

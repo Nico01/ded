@@ -59,22 +59,24 @@ void print_string(const Binary& b, uint64_t from, const Analyzer::Str& str, uint
 // it is shown relative to the nearest code segment that can address it.
 void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, uint64_t to)
 {
-    if (b.ne) {
-        // Data belongs to an NE segment; address it by segment number
+    if (b.segmented()) {
+        // Data belongs to a segment; address it by segment number. The
+        // containing segment is the last one starting at or before the
+        // offset, which stays right when an OMF group's first segment
+        // addressably spans the group.
+        const std::vector<Binary::SegView> views = b.segment_views();
         while (from < to) {
-            const NeSegment *seg = nullptr;
-            for (const NeSegment& s : b.ne->segments)
-                if (from >= s.image_off && from < s.image_off + s.alloc) {
-                    seg = &s;
-                    break;
-                }
+            const Binary::SegView *seg = nullptr;
+            for (const Binary::SegView& v : views)
+                if (from >= v.image_off && from < v.image_off + v.alloc &&
+                    (!seg || v.image_off >= seg->image_off))
+                    seg = &v;
             if (!seg) { // cannot happen: the image is the segments
                 ++from;
                 continue;
             }
             const uint64_t end = std::min(to, seg->image_off + seg->alloc);
-            hexdump(b, std::span{b.data}.subspan(from, end - from),
-                    static_cast<uint16_t>(seg->number),
+            hexdump(b, std::span{b.data}.subspan(from, end - from), seg->seg_value,
                     static_cast<uint32_t>(from - seg->image_off));
             from = end;
         }
@@ -183,13 +185,22 @@ void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Re
         if (cs_disasm_iter(d.handle, &code, &size, &addr, insn.get())) {
             std::string operand;
 
-            if (const auto target = Analyzer::direct_target(d.handle, b, *insn, in.seg)) {
+            // A call to an unresolved OMF external holds only the addend:
+            // its apparent target is not a label, whatever sits there
+            bool extern_fixup = false;
+            if (b.omf)
+                for (uint64_t i = address + 1; i < address + in.size; ++i)
+                    extern_fixup = extern_fixup || b.import_name(i) != nullptr;
+
+            if (!extern_fixup) {
+                if (const auto target = Analyzer::direct_target(d.handle, b, *insn, in.seg)) {
                 // Only name a target an instruction actually starts at: one
                 // landing inside another instruction has no label line in
                 // the listing, and its raw address says so more honestly
                 if (const auto label = r.labels.find(*target);
                     label != r.labels.end() && label->second.visited)
                     operand = label_name(b, label->second);
+                }
             }
 
             print_insn_r(*insn, b.addr_str(in.seg, in.off), in.ah, in.exit, in.note, operand);
@@ -206,12 +217,15 @@ void ls_disasm(const Binary& b, const Disasm::Disassembler& d)
 {
     const auto insn = d.make_insn();
 
-    if (b.ne) {
+    if (b.segmented()) {
         // Linear sweep, one code segment at a time
-        for (const NeSegment& s : b.ne->segments) {
+        for (const Binary::SegView& s : b.segment_views()) {
             if (!s.code)
                 continue;
-            out("\n; segment {} ({} bytes)\n", s.number, s.file_len);
+            if (s.name.empty())
+                out("\n; segment {} ({} bytes)\n", s.number, s.file_len);
+            else
+                out("\n; segment {} {} ({} bytes)\n", s.number, s.name, s.file_len);
             uint64_t file = s.image_off;
             const uint64_t end = s.image_off + s.file_len;
             while (file < end) {
@@ -220,7 +234,7 @@ void ls_disasm(const Binary& b, const Disasm::Disassembler& d)
                 size_t size = end - file;
                 if (!cs_disasm_iter(d.handle, &code, &size, &addr, insn.get()))
                     break;
-                print_insn(*insn, b.addr_str(static_cast<uint16_t>(s.number),
+                print_insn(*insn, b.addr_str(s.seg_value,
                                              static_cast<uint16_t>(file - s.image_off)));
                 file += insn->size;
             }

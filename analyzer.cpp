@@ -83,6 +83,28 @@ std::optional<std::pair<Loc, uint64_t>> get_target(const Binary& b, const cs_ins
     return std::nullopt;
 }
 
+// The name of an unresolved OMF external fixed up inside this instruction,
+// if any. A near call to an external holds only the addend, so its apparent
+// target is meaningless and must not be followed or labelled.
+// Note for an import/external fixup: an OMF symbol resolved in another
+// segment is named plainly, only unresolved ones are "extern".
+std::string import_note(const Binary& b, const std::string& name)
+{
+    if (b.omf && !std::ranges::contains(b.omf->externs, name))
+        return std::format("; {}", name);
+    return std::format("; {} {}", b.omf ? "extern" : "import", name);
+}
+
+const std::string *omf_extern_in(const Binary& b, uint64_t addr, size_t size)
+{
+    if (!b.omf)
+        return nullptr;
+    for (uint64_t i = addr + 1; i < addr + size; ++i)
+        if (const std::string *name = b.import_name(i))
+            return name;
+    return nullptr;
+}
+
 void add_label(Analyzer::Result& r, csh handle, const cs_insn& insn, uint64_t from, uint16_t seg, Loc target,
                uint64_t file, Analyzer::Address_type type)
 {
@@ -169,7 +191,9 @@ void explore(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r
                 reg.invalidate();
 
             if (f.call || f.branch) {
-                if (const auto target = get_target(b, *insn, loc.seg, false)) {
+                if (omf_extern_in(b, addr, insn->size)) {
+                    // Call/jump to an unresolved external: annotate() names it
+                } else if (const auto target = get_target(b, *insn, loc.seg, false)) {
                     const Analyzer::Address_type type = f.call ? Analyzer::Address_type::Call
                                                       : f.uncond ? Analyzer::Address_type::Jump
                                                                  : Analyzer::Address_type::JmpX;
@@ -531,10 +555,12 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
             seg = 0; // DS = CS in a .COM
         else if (v.ds.known)
             seg = v.ds.value;
-        else if (b.ne && b.ne->autodata) {
-            // DS is the automatic data segment unless the code changed it
-            seg = static_cast<uint16_t>(b.ne->autodata);
-            assumed = " (DS unknown, table assumed in the automatic data segment)";
+        else if (const auto data_seg = b.data_seg()) {
+            // DS is the automatic data segment (NE) or DGROUP (OMF)
+            // unless the code changed it
+            seg = *data_seg;
+            assumed = b.ne ? " (DS unknown, table assumed in the automatic data segment)"
+                           : " (DS unknown, table assumed in DGROUP)";
         } else {
             // DS is not known. Tables in the code segment are common enough
             // to be worth trying, and the note says it is an assumption.
@@ -689,8 +715,8 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
         seg = v.es.value;
     else if ((m.segment == X86_REG_DS || m.segment == X86_REG_INVALID) && v.ds.known)
         seg = v.ds.value;
-    else if ((m.segment == X86_REG_DS || m.segment == X86_REG_INVALID) && b.ne && b.ne->autodata)
-        seg = static_cast<uint16_t>(b.ne->autodata); // DS unless changed
+    else if ((m.segment == X86_REG_DS || m.segment == X86_REG_INVALID) && b.data_seg())
+        seg = *b.data_seg(); // DS unless changed
     else
         return false;
 
@@ -701,12 +727,11 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
 
     const uint64_t file = *at;
 
-    // A far pointer to an imported NE function: name it, do not follow it
-    if (b.ne) {
-        if (const auto it = b.ne->import_at.find(file); it != b.ne->import_at.end()) {
-            in.note = std::format("; import {}", it->second);
-            return true;
-        }
+    // A far pointer to an imported NE function or an unresolved OMF
+    // external: name it, do not follow it
+    if (const std::string *name = b.import_name(file)) {
+        in.note = import_note(b, *name);
+        return true;
     }
 
     if (!b.reloc.contains(file + 2)) // the segment word must be relocated
@@ -879,10 +904,9 @@ bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& 
             if (!get_target(b, *insn, in.seg)) {
                 // A direct far call to an imported NE function: the far
                 // pointer is the instruction operand, at addr + 1
-                if (b.ne && in.note.empty()) {
-                    if (const auto it = b.ne->import_at.find(addr + 1);
-                        it != b.ne->import_at.end())
-                        in.note = std::format("; import {}", it->second);
+                if (in.note.empty()) {
+                    if (const std::string *name = b.import_name(addr + 1))
+                        in.note = import_note(b, *name);
                 }
 
                 if (in.note.empty() &&
@@ -893,6 +917,13 @@ bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& 
                 if (in.note.empty())
                     ++unresolved;
             }
+        }
+
+        // An OMF fixup against an unresolved external anywhere in the
+        // instruction (near call, mov ax, offset extern, ...): name it.
+        if (in.note.empty()) {
+            if (const std::string *name = omf_extern_in(b, addr, insn->size))
+                in.note = import_note(b, *name);
         }
 
         // DOS/BIOS services and subroutines can return anything in the
@@ -975,28 +1006,25 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
     std::deque<Loc> work{{b.entry_seg, b.entry_off}};
 
     // NE entry table entries (exported functions, window procedures, ...)
-    // are entry points nothing in the file necessarily calls.
-    if (b.ne) {
-        for (const NeEntryPoint& e : b.ne->entries) {
-            const auto file = b.to_file(e.seg, e.off);
-            if (!file)
-                continue;
-            auto [it, ok] = r.labels.try_emplace(
-                *file, Analyzer::Address{.value = *file, .seg = e.seg, .off = e.off,
-                                         .type = Analyzer::Address_type::Call, .name = {}});
-            if (!e.name.empty() && it->second.name.empty()) {
-                // Label names must be one token
-                std::string name = e.name;
-                for (char& c : name)
-                    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '@' && c != '$')
-                        c = '_';
-                it->second.name = name;
-            }
-            it->second.xref.push_back(Analyzer::XRef{
-                *file, e.seg, e.off, 0,
-                std::format("{} ordinal {}", e.exported ? "export" : "entry", e.ordinal)});
-            work.push_back(Loc{e.seg, e.off});
+    // and OMF publics in code segments are entry points nothing in the
+    // file necessarily calls.
+    for (const Binary::SeedEntry& e : b.seed_entries()) {
+        const auto file = b.to_file(e.seg, e.off);
+        if (!file)
+            continue;
+        auto [it, ok] = r.labels.try_emplace(
+            *file, Analyzer::Address{.value = *file, .seg = e.seg, .off = e.off,
+                                     .type = Analyzer::Address_type::Call, .name = {}});
+        if (!e.name.empty() && it->second.name.empty()) {
+            // Label names must be one token
+            std::string name = e.name;
+            for (char& c : name)
+                if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '@' && c != '$')
+                    c = '_';
+            it->second.name = name;
         }
+        it->second.xref.push_back(Analyzer::XRef{*file, e.seg, e.off, 0, e.xref});
+        work.push_back(Loc{e.seg, e.off});
     }
 
     // A relocated word with a word before it is a far pointer in the data:
@@ -1017,15 +1045,19 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
 
         uint16_t xseg;
         uint16_t xoff;
-        if (b.ne) {
-            // The pointer sits in some NE segment; name it by that segment
+        if (b.segmented()) {
+            // The pointer sits in some segment; name it by that segment.
+            // With group-extended ranges the containing segment is the
+            // last one starting at or before the pointer.
             xseg = 0;
             xoff = 0;
-            for (const NeSegment& s : b.ne->segments)
-                if (file - 2 >= s.image_off && file - 2 < s.image_off + s.alloc) {
-                    xseg = static_cast<uint16_t>(s.number);
+            uint64_t best = 0;
+            for (const Binary::SegView& s : b.segment_views())
+                if (file - 2 >= s.image_off && file - 2 < s.image_off + s.alloc &&
+                    s.image_off >= best) {
+                    best = s.image_off;
+                    xseg = s.seg_value;
                     xoff = static_cast<uint16_t>(file - 2 - s.image_off);
-                    break;
                 }
         } else {
             const uint32_t linear = b.to_linear(file - 2);

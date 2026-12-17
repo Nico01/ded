@@ -99,6 +99,11 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
         err("; NE: {} segments, {} entry table entries, {} imports from {} modules\n",
             bin.ne->segments.size(), bin.ne->entries.size(), bin.ne->imports.size(),
             bin.ne->modules.size());
+    if (bin.omf)
+        err("; OMF: {} module{}, {} segments, {} publics, {} unresolved externs, "
+            "{} fixups\n",
+            bin.omf->modules.size(), bin.omf->modules.size() == 1 ? "" : "s", bin.omf->segments.size(), bin.omf->publics.size(),
+            bin.omf->externs.size(), bin.omf->fixup_count);
     err("; Not followed: {} indirect or out of file branches - {} paths into the middle of an instruction"
         " - {} paths into invalid opcodes\n\n", r.unresolved, r.overlaps, r.invalid);
 }

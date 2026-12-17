@@ -57,6 +57,58 @@ struct NeInfo {
     size_t osfixups = 0;
 };
 
+// OMF (.obj/.lib) metadata, when the file is an object module or library.
+// As with NE, a segment's index is used as its segment value (numbered
+// across all modules of a library), so 0003:0123 is offset 0x123 in the
+// third segment. Absolute segments keep their frame number instead.
+struct OmfSegment {
+    int number = 0;          // 1-based segment index across all modules
+    uint16_t seg_value = 0;  // segment value used in addresses
+    uint64_t image_off = 0;  // offset of the segment in the load image
+    uint32_t file_len = 0;   // bytes of data placed in the segment
+    uint32_t alloc = 0;      // bytes in the image, BSS zero fill included
+    uint32_t addr_alloc = 0; // alloc, extended over its group for DS:offset
+    std::string name;
+    std::string class_name;
+    std::string module;
+    int align = 0;   // ACBP alignment field
+    int combine = 0; // ACBP combination field
+    bool code = true;
+    bool use32 = false;
+    bool debug = false;
+};
+
+struct OmfPublic {
+    std::string name;
+    uint16_t seg = 0; // segment value
+    uint32_t off = 0;
+    bool local = false;
+    bool code = false; // in a code segment: seeded as an entry point
+};
+
+struct OmfGroup {
+    std::string name;
+    std::vector<int> members; // segment numbers
+};
+
+struct OmfInfo {
+    std::string description; // e.g. "OMF object module" / "OMF library"
+    bool library = false;
+    std::vector<std::string> modules; // module names, in order
+    std::vector<OmfSegment> segments;
+    std::vector<OmfGroup> groups;
+    std::vector<OmfPublic> publics;
+    std::vector<std::string> externs; // unresolved external names, encounter order
+    // Image offset of an extern fixup location -> external name
+    std::map<uint64_t, std::string> import_at;
+    std::vector<std::string> warnings;
+    int dgroup_seg = 0; // segment value of DGROUP's first segment, 0 if none
+    size_t fixup_count = 0;
+    size_t bakpat_count = 0;
+    size_t resolved_externs = 0; // externs satisfied by another module
+    size_t checksum_errors = 0;
+};
+
 class Binary {
 public:
     Bin_type type = Bin_type::Com;
@@ -88,7 +140,45 @@ public:
     std::optional<NeInfo> ne;
     size_t ne_file_size = 0; // size of the NE file, when NE
 
+    // Set when the file is an OMF object module or library: `data` then
+    // holds the load image built from its segments, fixups applied.
+    std::optional<OmfInfo> omf;
+    size_t omf_file_size = 0; // size of the OMF file, when OMF
+
     explicit Binary(const Options& o);
+
+    // True when addresses are segment numbers into a concatenated segment
+    // image (NE or OMF) rather than paragraphs of a DOS load image.
+    [[nodiscard]] bool segmented() const noexcept { return ne || omf; }
+
+    // A segment of a segmented image, for printing and linear sweep.
+    struct SegView {
+        int number;
+        uint16_t seg_value;
+        uint64_t image_off;
+        uint32_t file_len;
+        uint32_t alloc;
+        bool code;
+        std::string name; // "NAME CLASS" for OMF, empty for NE
+    };
+    [[nodiscard]] std::vector<SegView> segment_views() const;
+
+    // Entry points nothing in the file necessarily calls: NE entry table
+    // entries, OMF publics in code segments.
+    struct SeedEntry {
+        uint16_t seg;
+        uint16_t off;
+        std::string name;
+        std::string xref;
+    };
+    [[nodiscard]] std::vector<SeedEntry> seed_entries() const;
+
+    // Segment DS is assumed to hold when nothing sets it: the NE automatic
+    // data segment, or the first segment of an OMF DGROUP.
+    [[nodiscard]] std::optional<uint16_t> data_seg() const;
+
+    // Name of the imported/external function fixed up at an image offset.
+    [[nodiscard]] const std::string *import_name(uint64_t image_off) const;
 
     [[nodiscard]] size_t fsize() const noexcept { return data.size(); }
 

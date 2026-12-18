@@ -10,6 +10,16 @@
 
 namespace {
 
+// Installs the LineInfo collector for one listing print and
+// detaches it afterwards, trailing partial line included. With no
+// vector (the CLI) every mark is a no-op.
+struct LineGuard {
+    explicit LineGuard(std::vector<LineInfo> *lines) { set_line_collector(lines); }
+    ~LineGuard() { finish_line_collector(); }
+    LineGuard(const LineGuard&) = delete;
+    LineGuard& operator=(const LineGuard&) = delete;
+};
+
 // Return true if the instruction writes one of the registers, explicitly or
 // implicitly (Capstone lists the implicit writes too).
 template <typename Pred>
@@ -60,11 +70,13 @@ void print_string(const Binary& b, const Analyzer::Result& r, uint64_t from,
     // generated str_ name otherwise (a public name at the same
     // offset keeps the str_ line it has always had)
     const auto label = r.data.find(from);
+    out("\n");
+    mark_line({from, LineInfo::Definition});
     if (label != r.data.end() && !label->second.user_name.empty())
-        out("\n; {}: \"{}\" (renamed by user annotation)",
+        out("; {}: \"{}\" (renamed by user annotation)",
             label->second.user_name, text);
     else
-        out("\n; str_{}: \"{}\"", b.addr_str(str.seg, str.off), text);
+        out("; str_{}: \"{}\"", b.addr_str(str.seg, str.off), text);
     if (label != r.data.end()) {
         if (!label->second.type_note.empty())
             out(" : {}", label->second.type_note);
@@ -96,7 +108,7 @@ void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, ui
             }
             const uint64_t end = std::min(to, seg->image_off + seg->alloc);
             hexdump(b, std::span{b.data}.subspan(from, end - from), seg->seg_value,
-                    static_cast<uint32_t>(from - seg->image_off), header);
+                    static_cast<uint32_t>(from - seg->image_off), header, from);
             header = false;
             from = end;
         }
@@ -122,7 +134,7 @@ void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, ui
         const size_t size = std::min<uint64_t>(to - from, 0x10000 - off);
 
         hexdump(b, std::span{b.data}.subspan(from, size), static_cast<uint16_t>(base >> 4), off,
-                header);
+                header, from);
         header = false;
 
         from += size;
@@ -352,8 +364,9 @@ void Registers::set_reg(const cs_insn& insn)
 // Print the result of the analysis: the instructions reached by the traversal
 // as code, everything in between as data.
 void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Result& r,
-              bool att_syntax)
+              bool att_syntax, std::vector<LineInfo> *lines)
 {
+    const LineGuard guard(lines);
     const auto insn = d.make_insn();
     uint64_t pos = b.image; // first byte not printed yet
 
@@ -414,7 +427,8 @@ void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Re
                     operand = labelled_operands(b, r, *insn, it->second, att_syntax);
             }
 
-            print_insn_r(*insn, b.addr_str(in.seg, in.off), in.ah, in.exit, in.note, operand);
+            print_insn_r(*insn, b.addr_str(in.seg, in.off), address, in.ah, in.exit, in.note,
+                         operand);
         }
 
         pos = address + in.size;
@@ -424,8 +438,10 @@ void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Re
         dump_data(b, r, pos, b.fsize());
 }
 
-void ls_disasm(const Binary& b, const Disasm::Disassembler& d)
+void ls_disasm(const Binary& b, const Disasm::Disassembler& d,
+               std::vector<LineInfo> *lines)
 {
+    const LineGuard guard(lines);
     const auto insn = d.make_insn();
 
     if (b.segmented()) {
@@ -446,13 +462,15 @@ void ls_disasm(const Binary& b, const Disasm::Disassembler& d)
                 if (!cs_disasm_iter(d.handle, &code, &size, &addr, insn.get()))
                     break;
                 print_insn(*insn, b.addr_str(s.seg_value,
-                                             static_cast<uint16_t>(file - s.image_off)));
+                                             static_cast<uint16_t>(file - s.image_off)),
+                           file);
                 file += insn->size;
             }
         }
         return;
     }
 
+    mark_line({b.entry, LineInfo::Definition});
     out(".start:\n");
 
     uint64_t file = b.entry;
@@ -474,7 +492,8 @@ void ls_disasm(const Binary& b, const Disasm::Disassembler& d)
         if (!cs_disasm_iter(d.handle, &code, &size, &addr, insn.get()))
             break;
 
-        print_insn(*insn, b.addr_str(static_cast<uint16_t>(seg), static_cast<uint16_t>(off)));
+        print_insn(*insn, b.addr_str(static_cast<uint16_t>(seg), static_cast<uint16_t>(off)),
+                   file);
 
         file += insn->size;
         off += insn->size;

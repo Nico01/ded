@@ -169,76 +169,123 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
             result = Pipeline::run(*bin, *dis, config);
         }
 
-        annot_ = std::move(annot);
-        annot_warnings_ = std::move(annot_warnings);
-        sidecar_ = std::move(sidecar);
-        file_annot_ = std::move(file_annot);
-        bin_ = std::move(bin);
-        dis_ = std::move(dis);
-        result_ = std::move(result);
-        options_ = options;
-        path_ = path;
-        header_ = header;
-        stats_ = stats;
+        // The previous session stays on screen if anything below
+        // throws (the banner, the listing print): keep it whole
+        // until the new one is complete, then drop it.
+        auto old_bin = std::move(bin_);
+        auto old_dis = std::move(dis_);
+        auto old_result = std::move(result_);
+        const GuiOptions old_options = options_;
+        const QString old_path = path_;
+        const QString old_banner = banner_;
+        const QString old_listing = listing_;
+        const std::string old_listing_bytes = listing_bytes_;
+        const std::vector<LineInfo> old_lines = lines_;
+        const QString old_header = header_;
+        const QString old_stats = stats_;
+        const auto old_name_map = name_map_;
+        const Annot::Set old_annot = annot_;
+        const std::vector<QString> old_annot_warnings = annot_warnings_;
+        const Annot::Set old_sidecar = sidecar_;
+        const Annot::Set old_file_annot = file_annot_;
+        const size_t old_function_count = function_count;
+        const size_t old_instruction_count = instruction_count;
+        const size_t old_label_count = label_count;
+        const QString old_main_address = main_address;
+        try {
+            annot_ = std::move(annot);
+            annot_warnings_ = std::move(annot_warnings);
+            sidecar_ = std::move(sidecar);
+            file_annot_ = std::move(file_annot);
+            bin_ = std::move(bin);
+            dis_ = std::move(dis);
+            result_ = std::move(result);
+            options_ = options;
+            path_ = path;
+            header_ = header;
+            stats_ = stats;
 
-        // Banner: format/packer, compiler, main, counts.
-        QStringList parts;
-        parts << QFileInfo(path).fileName();
-        if (bin_->ne)
-            parts << qs(bin_->ne->description);
-        else if (bin_->omf)
-            parts << qs(bin_->omf->description);
-        else if (!bin_->packed.empty())
-            parts << QString("MZ, packed with %1 (decompressed)").arg(qs(bin_->packed));
-        else
-            parts << (bin_->type == Bin_type::Exe ? "MZ executable" : "COM executable");
-        if (bin_->compiler)
-            parts << qs(bin_->compiler->name);
-        main_address.clear();
-        if (bin_->compiler && bin_->compiler->main) {
-            // The compiler can name a main that is not in this file
-            // (the startup object of a library, where _main is an
-            // unresolved external): in recursive mode only claim a
-            // main the analysis actually reached and labelled. In
-            // linear mode there is no analysis to check against, so
-            // the compiler's word stands.
-            if (!result_)
-                main_address = qs(bin_->addr_str(bin_->compiler->main->first,
-                                                 bin_->compiler->main->second));
+            // Banner: format/packer, compiler, main, counts.
+            QStringList parts;
+            parts << QFileInfo(path).fileName();
+            if (bin_->ne)
+                parts << qs(bin_->ne->description);
+            else if (bin_->omf)
+                parts << qs(bin_->omf->description);
+            else if (!bin_->packed.empty())
+                parts << QString("MZ, packed with %1 (decompressed)").arg(qs(bin_->packed));
             else
+                parts << (bin_->type == Bin_type::Exe ? "MZ executable" : "COM executable");
+            if (bin_->compiler)
+                parts << qs(bin_->compiler->name);
+            main_address.clear();
+            if (bin_->compiler && bin_->compiler->main) {
+                // The compiler can name a main that is not in this file
+                // (the startup object of a library, where _main is an
+                // unresolved external): in recursive mode only claim a
+                // main the analysis actually reached and labelled. In
+                // linear mode there is no analysis to check against, so
+                // the compiler's word stands.
+                if (!result_)
+                    main_address = qs(bin_->addr_str(bin_->compiler->main->first,
+                                                     bin_->compiler->main->second));
+                else
+                    for (const auto& [off, label] : result_->labels)
+                        if (label.visited && label.name == "main")
+                            main_address = qs(bin_->addr_str(label.seg, label.off));
+            }
+            if (!main_address.isEmpty())
+                parts << QString("main %1").arg(main_address);
+
+            function_count = instruction_count = label_count = 0;
+            if (result_) {
+                instruction_count = result_->code.size();
+                label_count = result_->labels.size();
                 for (const auto& [off, label] : result_->labels)
-                    if (label.visited && label.name == "main")
-                        main_address = qs(bin_->addr_str(label.seg, label.off));
-        }
-        if (!main_address.isEmpty())
-            parts << QString("main %1").arg(main_address);
+                    if (label.visited &&
+                        (label.type == Analyzer::Address_type::Call ||
+                         label.type == Analyzer::Address_type::Start))
+                        ++function_count; // entry included, unless data blocks it
+                parts << QString("%1 functions · %2 instructions · %3 labels")
+                             .arg(function_count)
+                             .arg(instruction_count)
+                             .arg(label_count);
+                if (result_->sig_used)
+                    parts << QString("%1 library functions recognised")
+                                 .arg(result_->sig_recognised);
+                if (!annot_.empty())
+                    parts << QString("%1 user annotations").arg(annot_.entries.size());
+                if (!annot_warnings_.empty())
+                    parts << QString("%1 annotation warnings")
+                                 .arg(annot_warnings_.size());
+            }
+            banner_ = parts.join("  —  ");
 
-        function_count = instruction_count = label_count = 0;
-        if (result_) {
-            instruction_count = result_->code.size();
-            label_count = result_->labels.size();
-            for (const auto& [off, label] : result_->labels)
-                if (label.visited &&
-                    (label.type == Analyzer::Address_type::Call ||
-                     label.type == Analyzer::Address_type::Start))
-                    ++function_count; // entry included, unless data blocks it
-            parts << QString("%1 functions · %2 instructions · %3 labels")
-                         .arg(function_count)
-                         .arg(instruction_count)
-                         .arg(label_count);
-            if (result_->sig_used)
-                parts << QString("%1 library functions recognised")
-                             .arg(result_->sig_recognised);
-            if (!annot_.empty())
-                parts << QString("%1 user annotations").arg(annot_.entries.size());
-            if (!annot_warnings_.empty())
-                parts << QString("%1 annotation warnings")
-                             .arg(annot_warnings_.size());
+            name_map_.clear();
+            print_listing(options_.syntax);
+        } catch (...) {
+            bin_ = std::move(old_bin);
+            dis_ = std::move(old_dis);
+            result_ = std::move(old_result);
+            options_ = old_options;
+            path_ = old_path;
+            banner_ = old_banner;
+            listing_ = old_listing;
+            listing_bytes_ = old_listing_bytes;
+            lines_ = old_lines;
+            header_ = old_header;
+            stats_ = old_stats;
+            name_map_ = old_name_map;
+            annot_ = old_annot;
+            annot_warnings_ = old_annot_warnings;
+            sidecar_ = old_sidecar;
+            file_annot_ = old_file_annot;
+            function_count = old_function_count;
+            instruction_count = old_instruction_count;
+            label_count = old_label_count;
+            main_address = old_main_address;
+            throw;
         }
-        banner_ = parts.join("  —  ");
-
-        name_map_.clear();
-        print_listing();
         return true;
     } catch (const std::exception& e) {
         // Not only runtime_error: a corrupt file must be reported,
@@ -250,22 +297,43 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
 
 void Session::set_syntax(const QString& syntax)
 {
-    options_.syntax = syntax;
     if (loaded())
-        print_listing();
+        print_listing(syntax);
+    options_.syntax = syntax; // only once the listing matches it
 }
 
-void Session::print_listing()
+void Session::print_listing(const QString& syntax)
 {
-    dis_->set_syntax(syntax_value(options_.syntax));
-    listing_bytes_ = capture_bytes([&] {
-        if (result_)
-            rt_print(*bin_, *dis_, *result_, options_.syntax == "att");
-        else
-            ls_disasm(*bin_, *dis_);
-    });
-    listing_ = QString::fromStdString(listing_bytes_);
+    dis_->set_syntax(syntax_value(syntax));
+    // Collected beside the text and only kept with it, so a failed
+    // print cannot leave lines_ describing another listing.
+    std::vector<LineInfo> lines;
+    std::string bytes;
+    try {
+        bytes = capture_bytes([&] {
+            if (result_)
+                rt_print(*bin_, *dis_, *result_, syntax == "att", &lines);
+            else
+                ls_disasm(*bin_, *dis_, &lines);
+        });
+    } catch (...) {
+        dis_->set_syntax(CS_OPT_SYNTAX_INTEL);
+        throw;
+    }
     dis_->set_syntax(CS_OPT_SYNTAX_INTEL); // analysis/CFG decode in Intel
+    QString listing = QString::fromStdString(bytes);
+    // The line map indexes the document by block number, and Qt
+    // breaks a block not only at '\n' but also at a lone '\r' and
+    // at U+2029, which hostile text can carry into the listing (a
+    // user comment, a signature or prototype name: none of those
+    // inputs rejects them). Each such character would shift every
+    // later line against its LineInfo, so the displayed copy --
+    // not the exported bytes -- shows a space instead.
+    listing.replace('\r', ' ');
+    listing.replace(QChar(0x2029), ' ');
+    listing_bytes_ = std::move(bytes);
+    lines_ = std::move(lines);
+    listing_ = std::move(listing);
 }
 
 std::vector<FunctionInfo> Session::functions() const
@@ -392,8 +460,8 @@ std::optional<uint64_t> Session::offset_of_name(const QString& name) const
     if (!result_ || name.isEmpty())
         return std::nullopt;
     if (name_map_.empty()) {
-        // Built once: the listing line map asks for every label line,
-        // and a linear scan per line is quadratic on large files.
+        // Built once: go-to and label resolution ask by name, and a
+        // linear scan per ask is wasteful on large files.
         for (const auto& [off, label] : result_->labels)
             if (label.visited && !label_name(*bin_, label).empty())
                 name_map_.emplace(qs(label_name(*bin_, label)), off);
@@ -422,40 +490,6 @@ int Session::count_name(const QString& name) const
         if (qs(data_label_name(*bin_, label)) == name)
             ++count;
     return count;
-}
-
-std::vector<std::pair<QString, uint64_t>> Session::label_definitions() const
-{
-    std::vector<std::pair<QString, uint64_t>> out;
-    if (!result_)
-        return out;
-    for (const auto& [off, label] : result_->labels)
-        if (label.visited && !label_name(*bin_, label).empty())
-            out.emplace_back(qs(label_name(*bin_, label)), off);
-    for (const auto& [off, label] : result_->data) {
-        // A data label inside decoded code is not printed as a
-        // definition line (the dump only covers the gaps), and a
-        // string at the same offset prints its str_ line instead.
-        if (result_->code.count(off))
-            continue;
-        if (const auto str = result_->strings.find(off);
-            str != result_->strings.end())
-            out.emplace_back(
-                label.user_name.empty()
-                    ? QString("str_%1").arg(qs(bin_->addr_str(str->second.seg,
-                                                              str->second.off)))
-                    : qs(label.user_name),
-                off);
-        else
-            out.emplace_back(qs(data_label_name(*bin_, label)), off);
-    }
-    for (const auto& [off, str] : result_->strings)
-        if (!result_->data.count(off) && !result_->code.count(off))
-            out.emplace_back(
-                QString("str_%1").arg(qs(bin_->addr_str(str.seg, str.off))), off);
-    std::sort(out.begin(), out.end(),
-              [](const auto& a, const auto& b) { return a.second < b.second; });
-    return out;
 }
 
 std::optional<uint64_t> Session::target_at_insn(uint64_t file_off,

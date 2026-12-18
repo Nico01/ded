@@ -2,10 +2,12 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "analyzer.h"
 #include "binary.h"
 #include "disassembler.h"
+#include "lineinfo.h"
 
 // What is known about AH and AL inside a block: nothing, until a
 // `mov ah/al/ax, imm` is seen.
@@ -21,6 +23,11 @@ struct Registers {
     [[nodiscard]] int al_value() const noexcept { return al ? *al : -1; }
 };
 
+// Print the listing. When `lines` is given it is filled with one
+// LineInfo per printed line (lineinfo.h), so a front end can map
+// lines to file offsets without parsing the text; the command line
+// tool passes nothing and the output is unchanged.
 void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Result& r,
-              bool att_syntax);
-void ls_disasm(const Binary& b, const Disasm::Disassembler& d);
+              bool att_syntax, std::vector<LineInfo> *lines = nullptr);
+void ls_disasm(const Binary& b, const Disasm::Disassembler& d,
+               std::vector<LineInfo> *lines = nullptr);

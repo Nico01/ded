@@ -132,13 +132,15 @@ std::string opcodes_str(const cs_insn& insn)
 
 } // namespace
 
-void print_insn(const cs_insn& insn, const std::string& addr)
+void print_insn(const cs_insn& insn, const std::string& addr, uint64_t file_off)
 {
+    mark_line({file_off, LineInfo::Instruction});
     out("{}:\t {:<20}\t{}  {}\n", addr, opcodes_str(insn), insn.mnemonic, insn.op_str);
 }
 
-void print_insn_r(const cs_insn& insn, const std::string& addr, uint8_t r_ah, bool exit,
-                  const std::string& note, const std::string& operand)
+void print_insn_r(const cs_insn& insn, const std::string& addr, uint64_t file_off,
+                  uint8_t r_ah, bool exit, const std::string& note,
+                  const std::string& operand)
 {
     std::string comment;
 
@@ -167,6 +169,7 @@ void print_insn_r(const cs_insn& insn, const std::string& addr, uint8_t r_ah, bo
 
     // A direct branch or call shows the name of its target label, when the
     // target has one, instead of the raw address Capstone decoded
+    mark_line({file_off, LineInfo::Instruction});
     out("{}:\t {:<20}\t{}  {} {}\n", addr, opcodes_str(insn), insn.mnemonic,
         operand.empty() ? insn.op_str : operand.c_str(), comment);
 
@@ -233,24 +236,34 @@ void print_label(const Binary& b, const Analyzer::Address& a)
         }
     };
 
+    // The definition line is marked with the label's file offset;
+    // the blank lines before it and the library notes after it are
+    // commentary and stay unmarked.
     switch (a.type) {
     case Start:
+        mark_line({a.value, LineInfo::Definition});
         out("; {}:\n", name);
         library();
         break;
     case Call:
-        out("\n\n; {} ~ ", name);
+        out("\n\n");
+        mark_line({a.value, LineInfo::Definition});
+        out("; {} ~ ", name);
         xref();
         library();
         break;
     case Handler:
-        out("\n\n; {} (int {:#04x}) ~ ", name, a.vector);
+        out("\n\n");
+        mark_line({a.value, LineInfo::Definition});
+        out("; {} (int {:#04x}) ~ ", name, a.vector);
         xref();
         library();
         break;
     case Jump:
     case JmpX:
-        out("\n; {} ~ ", name);
+        out("\n");
+        mark_line({a.value, LineInfo::Definition});
+        out("; {} ~ ", name);
         xref();
         library();
         break;
@@ -302,7 +315,9 @@ void print_data_xref(const Binary& b, const Analyzer::DataLabel& a)
 
 void print_data_label(const Binary& b, const Analyzer::DataLabel& a)
 {
-    out("\n; {}", data_label_name(b, a));
+    out("\n");
+    mark_line({a.value, LineInfo::Definition});
+    out("; {}", data_label_name(b, a));
     if (!a.user_name.empty())
         out(" (renamed by user annotation)");
     if (!a.type_note.empty())

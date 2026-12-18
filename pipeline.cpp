@@ -79,7 +79,7 @@ Analyzer::Result run(const Binary& b, const Disasm::Disassembler& d,
     if (config.print_listing) {
         if (config.listing_syntax)
             d.set_syntax(*config.listing_syntax);
-        rt_print(b, d, r, config.att_syntax);
+        rt_print(b, d, r, config.att_syntax, config.listing_lines);
     }
 
     if (config.report_stats)

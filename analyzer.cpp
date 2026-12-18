@@ -1650,6 +1650,7 @@ void collect_data_refs(const Binary& b, const Disasm::Disassembler& d, Analyzer:
                     for (auto& x : it->second.xref) {
                         x.istr += std::format("+{:#x}", it->first - prev->first);
                         auto& dest = r.data[prev->first];
+                        dest.value = prev->first; // if just default-built
                         dest.is_string = true;
                         dest.str_len = prev->second.len;
                         if (dest.seg == 0 && dest.off == 0) {

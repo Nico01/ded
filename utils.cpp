@@ -5,6 +5,13 @@
 
 namespace {
 std::function<void(std::string_view)> output_sink;
+
+// The LineInfo collector (lineinfo.h): the vector being filled, the
+// mark for the line currently being printed, and whether any of
+// that line has been emitted yet.
+std::vector<LineInfo> *line_collector = nullptr;
+LineInfo current_line;
+bool line_started = false;
 } // namespace
 
 void set_output_sink(std::function<void(std::string_view)> sink)
@@ -12,8 +19,49 @@ void set_output_sink(std::function<void(std::string_view)> sink)
     output_sink = std::move(sink);
 }
 
+void set_line_collector(std::vector<LineInfo> *lines)
+{
+    line_collector = lines;
+    current_line = {};
+    line_started = false;
+    if (lines)
+        lines->clear();
+}
+
+void mark_line(LineInfo info)
+{
+    if (line_collector)
+        current_line = info;
+}
+
+void feed_output_lines(std::string_view text)
+{
+    if (!line_collector)
+        return;
+    for (const char c : text) {
+        if (c == '\n') {
+            line_collector->push_back(current_line);
+            current_line = {};
+            line_started = false;
+        } else {
+            line_started = true;
+        }
+    }
+}
+
+void finish_line_collector()
+{
+    if (line_collector && line_started)
+        line_collector->push_back(current_line);
+    set_line_collector(nullptr);
+}
+
 void write_output(std::string_view text, bool error)
 {
+    // Only the listing is line-mapped; diagnostics (err) are not
+    // part of it, wherever the sink sends them.
+    if (!error && line_collector)
+        feed_output_lines(text);
     if (output_sink)
         output_sink(text);
     else
@@ -22,7 +70,7 @@ void write_output(std::string_view text, bool error)
 
 // Modified version of http://grapsus.net/blog/post/Hexadecimal-dump-in-C
 void hexdump(const Binary& b, std::span<const uint8_t> data, uint16_t seg, uint32_t off,
-             bool header)
+             bool header, uint64_t file_off)
 {
     if (header)
         out("\n; Data:\n");
@@ -31,8 +79,10 @@ void hexdump(const Binary& b, std::span<const uint8_t> data, uint16_t seg, uint3
     const size_t padded = size + (size % 16 ? 16 - size % 16 : 0);
 
     for (size_t i = 0; i < padded; ++i) {
-        if (i % 16 == 0)
+        if (i % 16 == 0) {
+            mark_line({file_off + i, LineInfo::Data});
             out(";{}: ", b.addr_str(seg, off + i));
+        }
 
         if (i < size)
             out("{:02x} ", data[i]);

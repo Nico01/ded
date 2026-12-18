@@ -45,6 +45,7 @@
 #include "binary.h"
 #include "disassembler.h"
 #include "flirt.h"
+#include "lineinfo.h"
 #include "proto.h"
 
 namespace Pipeline {
@@ -85,6 +86,10 @@ struct Config {
     bool print_listing = false;
     std::optional<cs_opt_value> listing_syntax;
     bool att_syntax = false; // rt_print's AT&T operand handling
+    // When set and the listing is printed here, filled with one
+    // LineInfo per printed line (lineinfo.h). The CLI leaves it
+    // null; the GUI prints the listing itself and collects there.
+    std::vector<LineInfo> *listing_lines = nullptr;
 
     // Reporting hooks, called at the point in the sequence where
     // the front ends have always reported. Any may be empty.

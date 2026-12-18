@@ -3,9 +3,10 @@
 // One loaded file and its analysis, driven in-process through the same
 // core the CLI uses (Binary, Analyzer, Flirt, Proto, rt_print). The
 // listing text is captured through the output sink in utils.h, so it is
-// byte-identical to what the CLI prints; functions, cross-references
-// and strings come from the structured Analyzer::Result, not from
-// parsing that text.
+// byte-identical to what the CLI prints, and the printer records one
+// LineInfo per listing line alongside it (lineinfo.h); functions,
+// cross-references and strings come from the structured
+// Analyzer::Result. Nothing parses the listing text.
 
 #include <cstdint>
 #include <memory>
@@ -22,6 +23,7 @@
 #include "../annot.h"
 #include "../binary.h"
 #include "../disassembler.h"
+#include "../lineinfo.h"
 
 struct GuiOptions {
     bool recursive = true;
@@ -77,6 +79,12 @@ public:
     // The listing exactly as the core printed it, for export: the
     // QString form cannot hold every byte a name might contain.
     [[nodiscard]] const std::string& listing_bytes() const { return listing_bytes_; }
+    // One LineInfo per listing line, in order: the line <-> file
+    // offset map's source, recorded by the printer as it printed.
+    [[nodiscard]] const std::vector<LineInfo>& listing_lines() const
+    {
+        return lines_;
+    }
     [[nodiscard]] const QString& header() const { return header_; }
     [[nodiscard]] const QString& stats() const { return stats_; }
     [[nodiscard]] const GuiOptions& options() const { return options_; }
@@ -113,13 +121,6 @@ public:
     // modules); this returns the first, count_name() says how many.
     [[nodiscard]] std::optional<uint64_t> offset_of_name(const QString& name) const;
     [[nodiscard]] int count_name(const QString& name) const;
-    // Every label definition the listing prints, as (printed name,
-    // file offset) in file order, duplicates included: code labels,
-    // data labels and string lines. The line map matches definition
-    // lines against this in order, so duplicate names and names the
-    // printer did not invent (library, export and public names,
-    // .COM str_0x... names) all resolve to their own line.
-    [[nodiscard]] std::vector<std::pair<QString, uint64_t>> label_definitions() const;
     // The labelled target of the instruction at `file_off` when it is
     // called `name` (a branch/call target or a labelled operand):
     // resolves a clicked name in context, which is the only way to
@@ -133,7 +134,7 @@ public:
     QString main_address; // empty when main was not recognised
 
 private:
-    void print_listing();
+    void print_listing(const QString& syntax);
 
     std::unique_ptr<Binary> bin_;
     std::unique_ptr<Disasm::Disassembler> dis_;
@@ -143,6 +144,7 @@ private:
     QString banner_;
     QString listing_;
     std::string listing_bytes_;
+    std::vector<LineInfo> lines_; // parallel to the listing's lines
     QString header_;
     QString stats_;
     mutable std::map<QString, uint64_t> name_map_; // label/data name -> offset

@@ -104,8 +104,8 @@ private:
     QAction *back_action_ = nullptr;
     QAction *forward_action_ = nullptr;
 
-    // Listing line <-> file offset, from the addresses and label
-    // definitions the printer emits, resolved against the Result.
+    // Listing line <-> file offset, built from the LineInfo the
+    // printer recorded for each line (lineinfo.h).
     std::vector<uint64_t> line_offset_; // UINT64_MAX when the line has none
     std::map<uint64_t, int> offset_line_;      // first line at an offset
     std::map<uint64_t, int> label_line_;       // label definition line

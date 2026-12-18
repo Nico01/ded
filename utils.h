@@ -9,6 +9,7 @@
 
 #include "analyzer.h"
 #include "binary.h"
+#include "lineinfo.h"
 
 // Where out() and err() write. By default that is stdout and stderr, as
 // the command line tool has always done; the GUI (gui/) installs a sink
@@ -33,6 +34,8 @@ void err(std::format_string<Args...> fmt, Args&&... args)
     write_output(std::format(fmt, std::forward<Args>(args)...), true);
 }
 
+// `file_off` is the file offset of data[0], recorded in the line
+// metadata for each hexdump row (lineinfo.h).
 void hexdump(const Binary& b, std::span<const uint8_t> data, uint16_t seg, uint32_t off,
-             bool header = true);
+             bool header, uint64_t file_off);
 void print_stats(const Binary& b, const Analyzer::Result& r);

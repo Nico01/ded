@@ -1,7 +1,6 @@
 #include "mainwindow.h"
 
 #include <algorithm>
-#include <deque>
 
 #include <QAction>
 #include <QCheckBox>
@@ -268,10 +267,22 @@ void MainWindow::build_ui()
         if (line >= 0 && line < static_cast<int>(line_offset_.size()) &&
             line_offset_[line] != no_offset)
             at = line_offset_[line];
-        session_.set_syntax(syntax);
+        try {
+            session_.set_syntax(syntax);
+        } catch (const std::exception& e) {
+            // The old listing is still on screen; put the controls
+            // back to describing it instead of taking the window down
+            options_ = session_.options();
+            sync_controls();
+            QMessageBox::critical(this, "Syntax", e.what());
+            return;
+        }
         options_.syntax = syntax;
-        listing_->setPlainText(session_.listing());
+        // Map before text: setPlainText moves the cursor, and the
+        // cursor handler must read the new listing's map, not the
+        // previous one's
         build_line_map();
+        listing_->setPlainText(session_.listing());
         if (at != no_offset)
             navigate_to_offset(at, false);
     });
@@ -735,9 +746,11 @@ void MainWindow::reload()
 
 void MainWindow::go_to_main()
 {
-    if (const auto off = session_.offset_of_name("main"))
+    if (const auto off = session_.offset_of_name("main")) {
         navigate_to_offset(*off);
-    else if (!session_.main_address.isEmpty())
+        return;
+    }
+    if (!session_.main_address.isEmpty())
         // main renamed by a user annotation: go by address
         if (const auto match = seg_off_pattern().match(session_.main_address);
             match.hasMatch())
@@ -775,8 +788,8 @@ QString MainWindow::current_function_name() const
 void MainWindow::refresh_panels()
 {
     banner_->setText(session_.banner());
+    build_line_map(); // before the text: see the syntax handler
     listing_->setPlainText(session_.listing());
-    build_line_map();
 
     function_list_ = session_.functions();
     functions_->clear();
@@ -826,59 +839,26 @@ void MainWindow::build_line_map()
     label_line_.clear();
     if (!session_.loaded())
         return;
-    const Binary& bin = session_.binary();
-    static const QRegularExpression insn_line(
-        R"(^;?([0-9a-f]{4}):([0-9a-f]{4}):)");
-    static const QRegularExpression com_line(R"(^;?(0x[0-9a-f]+):)");
-    // A definition line: "; name ~ xref", "; name:", "; name (int
-    // 0x..) ~", "; name : type ~", "; str_addr: \"...\"", and the
-    // linear sweep's bare ".start:". The name is matched against the
-    // definitions the analysis knows, in file order, so library,
-    // export and public names, .COM str_0x... names and duplicate
-    // names each land on their own line instead of the first line
-    // that merely carries the same name.
-    static const QRegularExpression definition_line(
-        R"(^; ([A-Za-z_.$][\w@$.:-]*?)(?:: (?=")| ~| \(int | : |$))");
-    std::map<QString, std::deque<uint64_t>> definitions;
-    for (const auto& [name, off] : session_.label_definitions())
-        definitions[name].push_back(off);
-
-    const QStringList lines = session_.listing().split('\n');
+    // The printer recorded one LineInfo per listing line as it
+    // printed (lineinfo.h): a definition line maps to the location
+    // it defines, an instruction or hexdump line to its file
+    // offset, commentary to nothing. No parsing the listing back,
+    // so duplicate names, library/export/public names and .COM
+    // names each land on their own line by construction.
+    const std::vector<LineInfo>& lines = session_.listing_lines();
     line_offset_.assign(lines.size(), no_offset);
-    for (int i = 0; i < lines.size(); ++i) {
-        const QString& line = lines[i];
-        std::optional<uint64_t> off;
-        if (const auto match = insn_line.match(line); match.hasMatch()) {
-            off = bin.to_file(match.captured(1).toUShort(nullptr, 16),
-                              match.captured(2).toUShort(nullptr, 16));
-        } else if (const auto match = com_line.match(line); match.hasMatch()) {
-            // COM addresses are load addresses (org 0x100)
-            const uint64_t address = match.captured(1).toULongLong(nullptr, 0);
-            if (address >= bin.org && address - bin.org + bin.image < bin.fsize())
-                off = address - bin.org + bin.image;
-        }
-        if (off) {
-            line_offset_[i] = *off;
-            offset_line_.emplace(*off, i);
-        }
-        QString name;
-        if (line == ".start:")
-            name = ".start";
-        else if (const auto match = definition_line.match(line); match.hasMatch()) {
-            name = match.captured(1);
-            if (name.endsWith(':'))
-                name.chop(1); // "; _foo@4:", "; str_0000:1234: \"...\""
-        }
-        if (!name.isEmpty()) {
-            const auto queue = definitions.find(name);
-            if (queue != definitions.end() && !queue->second.empty()) {
-                const uint64_t target = queue->second.front();
-                queue->second.pop_front();
-                label_line_.emplace(target, i);
-                if (line_offset_[i] == no_offset)
-                    line_offset_[i] = target;
-            }
-        }
+    for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+        if (!lines[i].offset)
+            continue;
+        line_offset_[i] = *lines[i].offset;
+        // Definitions are kept apart from instruction/data lines:
+        // navigation prefers the definition, and the nearest-line
+        // fallback searches instruction/data lines only, as it
+        // always has. First line at an offset wins in both maps.
+        if (lines[i].kind == LineInfo::Definition)
+            label_line_.emplace(*lines[i].offset, i);
+        else
+            offset_line_.emplace(*lines[i].offset, i);
     }
 }
 

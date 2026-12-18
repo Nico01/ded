@@ -7,9 +7,12 @@
 #include "analyzer.h"
 #include "binary.h"
 
-void print_insn(const cs_insn& insn, const std::string& addr);
-void print_insn_r(const cs_insn& insn, const std::string& addr, uint8_t r_ah, bool exit,
-                  const std::string& note, const std::string& operand);
+// `file_off` is the instruction's file offset, recorded in the
+// line metadata (lineinfo.h).
+void print_insn(const cs_insn& insn, const std::string& addr, uint64_t file_off);
+void print_insn_r(const cs_insn& insn, const std::string& addr, uint64_t file_off,
+                  uint8_t r_ah, bool exit, const std::string& note,
+                  const std::string& operand);
 
 // Name a label is printed with ("sub_...", "loc_...", ".start"), so a branch
 // operand can use the same name. Empty for a label that is not printed.

@@ -1,0 +1,93 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <vector>
+
+#include <QMainWindow>
+
+#include "session.h"
+
+class QAction;
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QListWidget;
+class QListWidgetItem;
+class QTabWidget;
+class QTextEdit;
+class ListingEdit;
+class HexView;
+class CfgView;
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    explicit MainWindow(QWidget *parent = nullptr);
+
+    // Load a file (also used for the command-line argument and the
+    // screenshot/dump-state modes). Returns false on error, after
+    // showing the core's message unless `quiet`.
+    bool open_file(const QString& path, bool quiet = false);
+    void set_sig_files(const QStringList& files);
+    void set_proto_files(const QStringList& files);
+    void go_to_main();
+    void show_graph(); // switch to the Graph tab (screenshot hook)
+    [[nodiscard]] int graph_blocks();
+    [[nodiscard]] const Session& session() const { return session_; }
+    [[nodiscard]] QString current_function_name() const;
+
+protected:
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
+
+private:
+    void build_ui();
+    void reload();
+    void refresh_panels();
+    void build_line_map();
+    void navigate_to_offset(uint64_t file_off, bool record = true);
+    void navigate_to_line(int line);
+    void go_back();
+    void go_forward();
+    void on_cursor_moved();
+    void update_xrefs(uint64_t file_off);
+    void update_graph(uint64_t file_off);
+    [[nodiscard]] uint64_t function_end(uint64_t function_off) const;
+    [[nodiscard]] std::optional<uint64_t> function_at(uint64_t file_off) const;
+
+    Session session_;
+    GuiOptions options_;
+    QString current_path_;
+
+    QLabel *banner_ = nullptr;
+    ListingEdit *listing_ = nullptr;
+    CfgView *graph_ = nullptr;
+    QTabWidget *centre_ = nullptr;
+    QLineEdit *function_search_ = nullptr;
+    QListWidget *functions_ = nullptr;
+    QListWidget *xrefs_ = nullptr;
+    QListWidget *strings_ = nullptr;
+    QTextEdit *header_ = nullptr;
+    HexView *hex_ = nullptr;
+    QWidget *find_bar_ = nullptr;
+    QLineEdit *find_edit_ = nullptr;
+    QComboBox *syntax_ = nullptr;
+    QCheckBox *recursive_ = nullptr;
+    QCheckBox *no_unpack_ = nullptr;
+    QAction *back_action_ = nullptr;
+    QAction *forward_action_ = nullptr;
+
+    // Listing line <-> file offset, from the addresses and label
+    // definitions the printer emits, resolved against the Result.
+    std::vector<uint64_t> line_offset_; // UINT64_MAX when the line has none
+    std::map<uint64_t, int> offset_line_;      // first line at an offset
+    std::map<uint64_t, int> label_line_;       // label definition line
+    std::vector<FunctionInfo> function_list_;
+
+    std::vector<uint64_t> history_;
+    size_t history_at_ = 0;
+    uint64_t graph_function_ = UINT64_MAX;
+    bool navigating_ = false;
+};

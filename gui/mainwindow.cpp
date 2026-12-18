@@ -1,0 +1,593 @@
+#include "mainwindow.h"
+
+#include <algorithm>
+
+#include <QAction>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDockWidget>
+#include <QDragEnterEvent>
+#include <QFile>
+#include <QFileDialog>
+#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QMimeData>
+#include <QRegularExpression>
+#include <QStatusBar>
+#include <QTabWidget>
+#include <QTextBlock>
+#include <QTextEdit>
+#include <QToolBar>
+#include <QVBoxLayout>
+
+#include "widgets.h"
+
+namespace {
+constexpr uint64_t no_offset = UINT64_MAX;
+}
+
+MainWindow::MainWindow(QWidget *parent)
+    : QMainWindow(parent)
+{
+    setWindowTitle("ded — DOS disassembler");
+    resize(1500, 950);
+    setAcceptDrops(true);
+    build_ui();
+}
+
+void MainWindow::build_ui()
+{
+    // Banner across the top
+    banner_ = new QLabel("Open a DOS executable (Ctrl+O), or drop it here");
+    banner_->setStyleSheet(
+        "background:#232733;color:#d6deeb;padding:7px 10px;font-weight:bold;");
+    auto *central = new QWidget;
+    auto *layout = new QVBoxLayout(central);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    layout->addWidget(banner_);
+
+    listing_ = new ListingEdit;
+    graph_ = new CfgView;
+    centre_ = new QTabWidget;
+    centre_->addTab(listing_, "Listing");
+    centre_->addTab(graph_, "Graph");
+    layout->addWidget(centre_);
+
+    // Find bar, hidden until Ctrl+F
+    find_bar_ = new QWidget;
+    auto *find_layout = new QHBoxLayout(find_bar_);
+    find_layout->setContentsMargins(6, 3, 6, 3);
+    find_edit_ = new QLineEdit;
+    find_edit_->setPlaceholderText("Find in listing…");
+    find_layout->addWidget(new QLabel("Find:"));
+    find_layout->addWidget(find_edit_);
+    find_bar_->hide();
+    layout->addWidget(find_bar_);
+    setCentralWidget(central);
+
+    // Left: searchable function list
+    auto *left = new QWidget;
+    auto *left_layout = new QVBoxLayout(left);
+    left_layout->setContentsMargins(4, 4, 4, 4);
+    function_search_ = new QLineEdit;
+    function_search_->setPlaceholderText("Filter functions…");
+    function_search_->setClearButtonEnabled(true);
+    functions_ = new QListWidget;
+    left_layout->addWidget(function_search_);
+    left_layout->addWidget(functions_);
+    auto *functions_dock = new QDockWidget("Functions", this);
+    functions_dock->setWidget(left);
+    addDockWidget(Qt::LeftDockWidgetArea, functions_dock);
+
+    // Right: xrefs, strings, header/statistics
+    xrefs_ = new QListWidget;
+    strings_ = new QListWidget;
+    header_ = new QTextEdit;
+    header_->setReadOnly(true);
+    QFont mono("monospace");
+    mono.setStyleHint(QFont::Monospace);
+    mono.setPointSize(9);
+    header_->setFont(mono);
+    auto *right_tabs = new QTabWidget;
+    right_tabs->addTab(xrefs_, "Xrefs");
+    right_tabs->addTab(strings_, "Strings");
+    right_tabs->addTab(header_, "Header");
+    auto *right_dock = new QDockWidget("References", this);
+    right_dock->setWidget(right_tabs);
+    addDockWidget(Qt::RightDockWidgetArea, right_dock);
+
+    // Bottom: hex dump
+    hex_ = new HexView;
+    auto *hex_dock = new QDockWidget("Hex", this);
+    hex_dock->setWidget(hex_);
+    addDockWidget(Qt::BottomDockWidgetArea, hex_dock);
+    resizeDocks({functions_dock, right_dock}, {300, 340}, Qt::Horizontal);
+    resizeDocks({hex_dock}, {170}, Qt::Vertical);
+
+    // Toolbar and menus
+    QToolBar *toolbar = addToolBar("Main");
+    toolbar->setMovable(false);
+    QAction *open = toolbar->addAction("Open…");
+    open->setShortcut(QKeySequence::Open);
+    back_action_ = toolbar->addAction("← Back");
+    back_action_->setShortcuts({QKeySequence(Qt::ALT | Qt::Key_Left),
+                                QKeySequence(Qt::Key_Escape)});
+    forward_action_ = toolbar->addAction("Forward →");
+    forward_action_->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Right));
+    QAction *go_to = toolbar->addAction("Go to…");
+    go_to->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_G));
+    QAction *find = toolbar->addAction("Find");
+    find->setShortcut(QKeySequence::Find);
+    toolbar->addSeparator();
+    toolbar->addWidget(new QLabel(" Syntax: "));
+    syntax_ = new QComboBox;
+    syntax_->addItems({"intel", "masm", "att"});
+    toolbar->addWidget(syntax_);
+    recursive_ = new QCheckBox("Recursive");
+    recursive_->setChecked(true);
+    toolbar->addWidget(recursive_);
+    no_unpack_ = new QCheckBox("No unpack");
+    toolbar->addWidget(no_unpack_);
+    toolbar->addSeparator();
+    QAction *sig = toolbar->addAction("Signatures…");
+    QAction *proto = toolbar->addAction("Prototypes…");
+    QAction *export_listing = toolbar->addAction("Export listing…");
+
+    QMenu *file_menu = menuBar()->addMenu("&File");
+    file_menu->addAction(open);
+    file_menu->addAction(export_listing);
+    file_menu->addSeparator();
+    QAction *clear_databases = file_menu->addAction("Clear signature/prototype files");
+    file_menu->addAction("Quit", QKeySequence::Quit, this, &QWidget::close);
+    QMenu *view_menu = menuBar()->addMenu("&View");
+    view_menu->addAction(functions_dock->toggleViewAction());
+    view_menu->addAction(right_dock->toggleViewAction());
+    view_menu->addAction(hex_dock->toggleViewAction());
+
+    connect(open, &QAction::triggered, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, "Open executable", QString(),
+            "Executables (*.exe *.EXE *.com *.COM *.dll *.DLL *.obj *.OBJ *.lib *.LIB);;"
+            "All files (*)");
+        if (!path.isEmpty())
+            open_file(path);
+    });
+    connect(back_action_, &QAction::triggered, this, &MainWindow::go_back);
+    connect(forward_action_, &QAction::triggered, this, &MainWindow::go_forward);
+    connect(go_to, &QAction::triggered, this, [this] {
+        bool ok = false;
+        const QString text = QInputDialog::getText(
+            this, "Go to", "Label name, segment:offset, or 0x file offset:",
+            QLineEdit::Normal, QString(), &ok);
+        if (!ok || text.trimmed().isEmpty() || !session_.loaded())
+            return;
+        const QString wanted = text.trimmed();
+        if (const auto off = session_.offset_of_name(wanted)) {
+            navigate_to_offset(*off);
+            return;
+        }
+        static const QRegularExpression seg_off(R"(^([0-9a-fA-F]{1,4}):([0-9a-fA-F]{1,4})$)");
+        if (const auto match = seg_off.match(wanted); match.hasMatch()) {
+            const auto off = session_.binary().to_file(
+                match.captured(1).toUShort(nullptr, 16),
+                match.captured(2).toUShort(nullptr, 16));
+            if (off) {
+                navigate_to_offset(*off);
+                return;
+            }
+        }
+        bool number_ok = false;
+        const qulonglong off = wanted.toULongLong(&number_ok, 0);
+        if (number_ok && off < session_.binary().fsize()) {
+            navigate_to_offset(off);
+            return;
+        }
+        statusBar()->showMessage(QString("Not found: %1").arg(wanted), 4000);
+    });
+    connect(find, &QAction::triggered, this, [this] {
+        find_bar_->show();
+        find_edit_->setFocus();
+        find_edit_->selectAll();
+    });
+    connect(find_edit_, &QLineEdit::returnPressed, this, [this] {
+        if (!listing_->find(find_edit_->text())) {
+            QTextCursor cursor = listing_->textCursor();
+            cursor.movePosition(QTextCursor::Start);
+            listing_->setTextCursor(cursor);
+            if (!listing_->find(find_edit_->text()))
+                statusBar()->showMessage("Not found", 3000);
+        }
+    });
+    connect(syntax_, &QComboBox::currentTextChanged, this, [this](const QString& syntax) {
+        if (!session_.loaded())
+            return;
+        const uint64_t at = history_.empty() ? no_offset : history_[history_at_];
+        session_.set_syntax(syntax);
+        listing_->setPlainText(session_.listing());
+        build_line_map();
+        if (at != no_offset)
+            navigate_to_offset(at, false);
+    });
+    connect(recursive_, &QCheckBox::toggled, this, [this](bool on) {
+        options_.recursive = on;
+        reload();
+    });
+    connect(no_unpack_, &QCheckBox::toggled, this, [this](bool on) {
+        options_.no_unpack = on;
+        reload();
+    });
+    connect(sig, &QAction::triggered, this, [this] {
+        const QStringList files = QFileDialog::getOpenFileNames(
+            this, "Signature databases (ded-siggen output)", QString(),
+            "Signature databases (*.sig);;All files (*)");
+        if (!files.isEmpty()) {
+            options_.sig_files += files;
+            reload();
+        }
+    });
+    connect(proto, &QAction::triggered, this, [this] {
+        const QStringList files = QFileDialog::getOpenFileNames(
+            this, "Prototype files", QString(), "Prototype files (*.proto *.txt);;"
+                                                 "All files (*)");
+        if (!files.isEmpty()) {
+            options_.proto_files += files;
+            reload();
+        }
+    });
+    connect(clear_databases, &QAction::triggered, this, [this] {
+        options_.sig_files.clear();
+        options_.proto_files.clear();
+        reload();
+    });
+    connect(export_listing, &QAction::triggered, this, [this] {
+        if (!session_.loaded())
+            return;
+        const QString path = QFileDialog::getSaveFileName(
+            this, "Export listing", current_path_ + ".txt", "Text (*.txt)");
+        if (path.isEmpty())
+            return;
+        QFile file(path);
+        if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            file.write(session_.listing().toUtf8());
+            statusBar()->showMessage(QString("Listing written to %1").arg(path), 4000);
+        } else {
+            QMessageBox::warning(this, "Export listing",
+                                 QString("Cannot write %1").arg(path));
+        }
+    });
+
+    connect(function_search_, &QLineEdit::textChanged, this,
+            [this](const QString& filter) {
+                for (int i = 0; i < functions_->count(); ++i) {
+                    QListWidgetItem *item = functions_->item(i);
+                    item->setHidden(!item->text().contains(filter, Qt::CaseInsensitive));
+                }
+            });
+    connect(functions_, &QListWidget::itemClicked, this,
+            [this](QListWidgetItem *item) {
+                navigate_to_offset(item->data(Qt::UserRole).toULongLong());
+            });
+    connect(xrefs_, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
+        navigate_to_offset(item->data(Qt::UserRole).toULongLong());
+    });
+    connect(strings_, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
+        navigate_to_offset(item->data(Qt::UserRole).toULongLong());
+    });
+    connect(listing_, &ListingEdit::labelActivated, this, [this](const QString& name) {
+        if (const auto off = session_.offset_of_name(name))
+            navigate_to_offset(*off);
+        else
+            statusBar()->showMessage(QString("No label named %1").arg(name), 3000);
+    });
+    connect(listing_, &QPlainTextEdit::cursorPositionChanged, this,
+            &MainWindow::on_cursor_moved);
+    connect(graph_, &CfgView::blockActivated, this, [this](uint64_t off) {
+        centre_->setCurrentWidget(listing_);
+        navigate_to_offset(off);
+    });
+    connect(centre_, &QTabWidget::currentChanged, this, [this](int index) {
+        if (centre_->widget(index) == graph_ && !history_.empty())
+            update_graph(history_[history_at_]);
+    });
+    back_action_->setEnabled(false);
+    forward_action_->setEnabled(false);
+}
+
+bool MainWindow::open_file(const QString& path, bool quiet)
+{
+    QString error;
+    options_.syntax = syntax_->currentText();
+    if (!session_.load(path, options_, error)) {
+        if (!quiet)
+            QMessageBox::critical(this, "Cannot open file",
+                                  QString("%1\n\n%2").arg(path, error));
+        else
+            statusBar()->showMessage(error, 6000);
+        return false;
+    }
+    current_path_ = path;
+    setWindowTitle(QString("ded — %1").arg(path));
+    refresh_panels();
+    go_to_main();
+    return true;
+}
+
+void MainWindow::set_sig_files(const QStringList& files) { options_.sig_files = files; }
+void MainWindow::set_proto_files(const QStringList& files) { options_.proto_files = files; }
+
+void MainWindow::reload()
+{
+    if (!current_path_.isEmpty())
+        open_file(current_path_);
+}
+
+void MainWindow::go_to_main()
+{
+    if (const auto off = session_.offset_of_name("main"))
+        navigate_to_offset(*off);
+    else if (session_.loaded())
+        navigate_to_offset(session_.binary().entry);
+}
+
+void MainWindow::show_graph()
+{
+    centre_->setCurrentWidget(graph_);
+    if (!history_.empty())
+        update_graph(history_[history_at_]);
+}
+
+int MainWindow::graph_blocks()
+{
+    show_graph();
+    return graph_->block_count();
+}
+
+QString MainWindow::current_function_name() const
+{
+    if (history_.empty())
+        return {};
+    const auto function = function_at(history_[history_at_]);
+    return function ? session_.name_at(*function) : QString{};
+}
+
+void MainWindow::refresh_panels()
+{
+    banner_->setText(session_.banner());
+    listing_->setPlainText(session_.listing());
+    build_line_map();
+
+    function_list_ = session_.functions();
+    functions_->clear();
+    for (const FunctionInfo& function : function_list_) {
+        auto *item = new QListWidgetItem(
+            QString("%1  %2").arg(function.address, function.name), functions_);
+        item->setData(Qt::UserRole, QVariant::fromValue<qulonglong>(function.file_off));
+        if (!function.detail.isEmpty())
+            item->setToolTip(function.detail);
+        if (function.library)
+            item->setForeground(QColor(0xc3, 0xe8, 0x8d));
+    }
+    function_search_->clear();
+
+    strings_->clear();
+    for (const StringInfo& string : session_.strings()) {
+        auto *item = new QListWidgetItem(
+            QString("%1  \"%2\"").arg(string.address, string.text), strings_);
+        item->setData(Qt::UserRole, QVariant::fromValue<qulonglong>(string.file_off));
+    }
+
+    header_->setPlainText(session_.header() + session_.stats());
+
+    std::map<uint64_t, QString> labels;
+    if (const Analyzer::Result *result = session_.result())
+        for (const auto& [off, label] : result->data)
+            labels[off] = session_.name_at(off);
+    hex_->set_image(session_.binary().data, labels);
+
+    history_.clear();
+    history_at_ = 0;
+    graph_function_ = no_offset;
+    graph_->clear_graph();
+    back_action_->setEnabled(false);
+    forward_action_->setEnabled(false);
+}
+
+void MainWindow::build_line_map()
+{
+    line_offset_.clear();
+    offset_line_.clear();
+    label_line_.clear();
+    if (!session_.loaded())
+        return;
+    const Binary& bin = session_.binary();
+    static const QRegularExpression insn_line(
+        R"(^;?([0-9a-f]{4}):([0-9a-f]{4}):)");
+    static const QRegularExpression com_line(R"(^;?(0x[0-9a-f]+):)");
+    static const QRegularExpression label_line(
+        R"(^; ((?:sub|loc|handler|data|str)_[0-9a-f]+(?::[0-9a-f]+)?|\.start|main)\b)");
+
+    const QStringList lines = session_.listing().split('\n');
+    line_offset_.assign(lines.size(), no_offset);
+    for (int i = 0; i < lines.size(); ++i) {
+        const QString& line = lines[i];
+        std::optional<uint64_t> off;
+        if (const auto match = insn_line.match(line); match.hasMatch()) {
+            off = bin.to_file(match.captured(1).toUShort(nullptr, 16),
+                              match.captured(2).toUShort(nullptr, 16));
+        } else if (const auto match = com_line.match(line); match.hasMatch()) {
+            // COM addresses are load addresses (org 0x100)
+            const uint64_t address = match.captured(1).toULongLong(nullptr, 0);
+            if (address >= bin.org && address - bin.org + bin.image < bin.fsize())
+                off = address - bin.org + bin.image;
+        }
+        if (off) {
+            line_offset_[i] = *off;
+            offset_line_.emplace(*off, i);
+        }
+        if (const auto match = label_line.match(line); match.hasMatch()) {
+            if (const auto target = session_.offset_of_name(match.captured(1))) {
+                label_line_.emplace(*target, i);
+                if (line_offset_[i] == no_offset)
+                    line_offset_[i] = *target;
+            }
+        }
+    }
+}
+
+void MainWindow::navigate_to_offset(uint64_t file_off, bool record)
+{
+    if (!session_.loaded())
+        return;
+    int line = -1;
+    if (const auto it = label_line_.find(file_off); it != label_line_.end())
+        line = it->second;
+    else if (const auto it = offset_line_.find(file_off); it != offset_line_.end())
+        line = it->second;
+    else {
+        // Nearest line at or after the offset (data between instructions)
+        for (const auto& [off, at] : offset_line_)
+            if (off >= file_off) {
+                line = at;
+                break;
+            }
+    }
+    if (line < 0)
+        return;
+    if (record) {
+        history_.resize(history_at_ + (history_.empty() ? 0 : 1));
+        if (history_.empty() || history_.back() != file_off)
+            history_.push_back(file_off);
+        history_at_ = history_.size() - 1;
+    }
+    back_action_->setEnabled(history_at_ > 0);
+    forward_action_->setEnabled(history_at_ + 1 < history_.size());
+    navigate_to_line(line);
+    update_xrefs(file_off);
+    uint64_t size = 1;
+    if (const Analyzer::Result *result = session_.result())
+        if (const auto it = result->code.find(file_off); it != result->code.end())
+            size = it->second.size;
+    hex_->show_offset(file_off, size);
+    if (centre_->currentWidget() == graph_)
+        update_graph(file_off);
+}
+
+void MainWindow::navigate_to_line(int line)
+{
+    navigating_ = true;
+    QTextCursor cursor(listing_->document()->findBlockByNumber(line));
+    listing_->setTextCursor(cursor);
+    listing_->centerCursor();
+    // Highlight the current line
+    QTextEdit::ExtraSelection selection;
+    selection.cursor = cursor;
+    selection.format.setBackground(QColor(0x2e, 0x3a, 0x52));
+    selection.format.setProperty(QTextFormat::FullWidthSelection, true);
+    listing_->setExtraSelections({selection});
+    navigating_ = false;
+}
+
+void MainWindow::go_back()
+{
+    if (history_at_ > 0) {
+        --history_at_;
+        navigate_to_offset(history_[history_at_], false);
+    }
+}
+
+void MainWindow::go_forward()
+{
+    if (history_at_ + 1 < history_.size()) {
+        ++history_at_;
+        navigate_to_offset(history_[history_at_], false);
+    }
+}
+
+void MainWindow::on_cursor_moved()
+{
+    if (navigating_ || !session_.loaded())
+        return;
+    const int line = listing_->textCursor().blockNumber();
+    if (line < 0 || line >= static_cast<int>(line_offset_.size()))
+        return;
+    const uint64_t off = line_offset_[line];
+    if (off == no_offset)
+        return;
+    update_xrefs(off);
+    uint64_t size = 1;
+    if (const Analyzer::Result *result = session_.result())
+        if (const auto it = result->code.find(off); it != result->code.end())
+            size = it->second.size;
+    hex_->show_offset(off, size);
+    const QString name = session_.name_at(off);
+    statusBar()->showMessage(
+        name.isEmpty() ? QString("offset 0x%1").arg(off, 0, 16)
+                       : QString("%1  (offset 0x%2)").arg(name).arg(off, 0, 16));
+}
+
+void MainWindow::update_xrefs(uint64_t file_off)
+{
+    xrefs_->clear();
+    const QString name = session_.name_at(file_off);
+    const std::vector<XrefInfo> xrefs = session_.xrefs_to(file_off);
+    if (xrefs.empty()) {
+        xrefs_->addItem(name.isEmpty() ? "(no references)"
+                                       : QString("%1: no references").arg(name));
+        return;
+    }
+    for (const XrefInfo& xref : xrefs) {
+        auto *item = new QListWidgetItem(
+            QString("%1  %2").arg(xref.from, xref.what), xrefs_);
+        item->setData(Qt::UserRole, QVariant::fromValue<qulonglong>(xref.file_off));
+    }
+}
+
+std::optional<uint64_t> MainWindow::function_at(uint64_t file_off) const
+{
+    std::optional<uint64_t> found;
+    for (const FunctionInfo& function : function_list_) {
+        if (function.file_off <= file_off)
+            found = function.file_off;
+        else
+            break;
+    }
+    return found;
+}
+
+uint64_t MainWindow::function_end(uint64_t function_off) const
+{
+    for (const FunctionInfo& function : function_list_)
+        if (function.file_off > function_off)
+            return function.file_off;
+    return session_.binary().fsize();
+}
+
+void MainWindow::update_graph(uint64_t file_off)
+{
+    const auto function = function_at(file_off);
+    if (!function || *function == graph_function_)
+        return;
+    graph_function_ = *function;
+    const int blocks = graph_->build(session_, *function, function_end(*function));
+    statusBar()->showMessage(
+        QString("Graph: %1, %2 blocks").arg(session_.name_at(*function)).arg(blocks),
+        4000);
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent *event)
+{
+    if (event->mimeData()->hasUrls())
+        event->acceptProposedAction();
+}
+
+void MainWindow::dropEvent(QDropEvent *event)
+{
+    const QList<QUrl> urls = event->mimeData()->urls();
+    if (!urls.isEmpty())
+        open_file(urls.first().toLocalFile());
+}

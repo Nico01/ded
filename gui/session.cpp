@@ -1,0 +1,319 @@
+#include "session.h"
+
+#include <cstdio>
+#include <fstream>
+#include <stdexcept>
+
+#include <QFileInfo>
+#include <getopt.h>
+
+#include "../core.h"
+#include "../flirt.h"
+#include "../insnfmt.h"
+#include "../proto.h"
+#include "../utils.h"
+
+namespace {
+
+// Capture everything the core prints while `fn` runs.
+template <typename Fn>
+QString capture(Fn&& fn)
+{
+    std::string text;
+    set_output_sink([&text](std::string_view chunk) { text += chunk; });
+    try {
+        fn();
+    } catch (...) {
+        set_output_sink(nullptr);
+        throw;
+    }
+    set_output_sink(nullptr);
+    return QString::fromStdString(text);
+}
+
+cs_opt_value syntax_value(const QString& syntax)
+{
+    if (syntax == "att")
+        return CS_OPT_SYNTAX_ATT;
+    if (syntax == "masm")
+        return CS_OPT_SYNTAX_MASM;
+    return CS_OPT_SYNTAX_INTEL;
+}
+
+bool looks_like_mz(const QString& path)
+{
+    std::ifstream f{path.toStdString(), std::ios::binary};
+    char magic[2] = {};
+    f.read(magic, 2);
+    return f.gcount() == 2 &&
+           ((magic[0] == 'M' && magic[1] == 'Z') || (magic[0] == 'Z' && magic[1] == 'M'));
+}
+
+QString qs(const std::string& s) { return QString::fromStdString(s); }
+
+} // namespace
+
+bool Session::load(const QString& path, const GuiOptions& options, QString& error)
+{
+    try {
+        // The core's Options is built from argv, exactly as the CLI
+        // builds it; the GUI fabricates the equivalent argument list.
+        // -h makes Binary print its header, captured for the header
+        // panel; it changes nothing else.
+        std::vector<std::string> args{"ded-gui"};
+        // MZ magic, or an .exe/.dll name: let the core reject a file
+        // that claims to be an executable but is not MZ, instead of
+        // silently disassembling it as a .COM.
+        const QString suffix = QFileInfo(path).suffix().toLower();
+        if (looks_like_mz(path) || suffix == "exe" || suffix == "dll")
+            args.emplace_back("-m");
+        args.emplace_back("-h");
+        if (options.recursive)
+            args.emplace_back("-r");
+        if (options.no_unpack)
+            args.emplace_back("-U");
+        args.emplace_back("-f");
+        args.push_back(path.toStdString());
+
+        std::vector<char *> argv;
+        for (std::string& a : args)
+            argv.push_back(a.data());
+        optind = 0; // getopt keeps global state between loads
+        const Options core_options{static_cast<int>(argv.size()), argv.data()};
+
+        std::unique_ptr<Binary> bin;
+        QString header = capture([&] { bin = std::make_unique<Binary>(core_options); });
+
+        auto dis = std::make_unique<Disasm::Disassembler>();
+        std::optional<Analyzer::Result> result;
+        QString stats;
+
+        if (options.recursive) {
+            // The same pipeline as main.cpp's disasm(): analyse in
+            // Intel syntax, recognise library functions, annotate
+            // prototypes, seed function-pointer callbacks and analyse
+            // once more when annotation found new code.
+            Flirt::Database db;
+            for (const QString& sig : options.sig_files)
+                Flirt::load_database(sig.toStdString(), db);
+            Proto::Table prototypes;
+            for (const QString& proto : options.proto_files)
+                Proto::load_prototypes(proto.toStdString(), prototypes);
+
+            result = Analyzer::analyze(*bin, *dis);
+            if (!options.sig_files.empty() || !options.proto_files.empty()) {
+                std::vector<Binary::SeedEntry> seeds;
+                for (int pass = 0; pass < 2; ++pass) {
+                    if (!options.sig_files.empty())
+                        Flirt::recognise(*bin, *result, db);
+                    std::vector<Binary::SeedEntry> found =
+                        Proto::annotate(*bin, *dis, *result, prototypes);
+                    bool fresh = false;
+                    for (const Binary::SeedEntry& seed : found) {
+                        bool known = false;
+                        for (const Binary::SeedEntry& old : seeds)
+                            known = known || (old.seg == seed.seg && old.off == seed.off);
+                        if (!known) {
+                            seeds.push_back(seed);
+                            fresh = true;
+                        }
+                    }
+                    if (!fresh || pass == 1)
+                        break;
+                    result = Analyzer::analyze(*bin, *dis, seeds);
+                }
+            }
+            stats = capture([&] { print_stats(*bin, *result); });
+        }
+
+        bin_ = std::move(bin);
+        dis_ = std::move(dis);
+        result_ = std::move(result);
+        options_ = options;
+        path_ = path;
+        header_ = header;
+        stats_ = stats;
+
+        // Banner: format/packer, compiler, main, counts.
+        QStringList parts;
+        parts << QFileInfo(path).fileName();
+        if (bin_->ne)
+            parts << qs(bin_->ne->description);
+        else if (bin_->omf)
+            parts << qs(bin_->omf->description);
+        else if (!bin_->packed.empty())
+            parts << QString("MZ, packed with %1 (decompressed)").arg(qs(bin_->packed));
+        else
+            parts << (bin_->type == Bin_type::Exe ? "MZ executable" : "COM executable");
+        if (bin_->compiler)
+            parts << qs(bin_->compiler->name);
+        main_address.clear();
+        if (bin_->compiler && bin_->compiler->main)
+            main_address = qs(bin_->addr_str(bin_->compiler->main->first,
+                                             bin_->compiler->main->second));
+        if (!main_address.isEmpty())
+            parts << QString("main %1").arg(main_address);
+
+        function_count = instruction_count = label_count = 0;
+        if (result_) {
+            instruction_count = result_->code.size();
+            label_count = result_->labels.size();
+            for (const auto& [off, label] : result_->labels)
+                if (label.visited && label.type == Analyzer::Address_type::Call)
+                    ++function_count;
+            ++function_count; // the entry point, as print_stats counts it
+            parts << QString("%1 functions · %2 instructions · %3 labels")
+                         .arg(function_count)
+                         .arg(instruction_count)
+                         .arg(label_count);
+            if (result_->sig_used)
+                parts << QString("%1 library functions recognised")
+                             .arg(result_->sig_recognised);
+        }
+        banner_ = parts.join("  —  ");
+
+        name_map_.clear();
+        print_listing();
+        return true;
+    } catch (const std::runtime_error& e) {
+        error = qs(e.what());
+        return false;
+    }
+}
+
+void Session::set_syntax(const QString& syntax)
+{
+    options_.syntax = syntax;
+    if (loaded())
+        print_listing();
+}
+
+void Session::print_listing()
+{
+    dis_->set_syntax(syntax_value(options_.syntax));
+    listing_ = capture([&] {
+        if (result_)
+            rt_print(*bin_, *dis_, *result_, options_.syntax == "att");
+        else
+            ls_disasm(*bin_, *dis_);
+    });
+    dis_->set_syntax(CS_OPT_SYNTAX_INTEL); // analysis/CFG decode in Intel
+}
+
+std::vector<FunctionInfo> Session::functions() const
+{
+    std::vector<FunctionInfo> out;
+    if (!result_)
+        return out;
+    using enum Analyzer::Address_type;
+    for (const auto& [off, label] : result_->labels) {
+        if (!label.visited || (label.type != Call && label.type != Start &&
+                               label.type != Handler))
+            continue;
+        FunctionInfo info;
+        info.name = qs(label_name(*bin_, label));
+        if (label.type == Handler)
+            info.name += QString(" (int 0x%1)").arg(label.vector, 2, 16, QChar('0'));
+        info.address = qs(bin_->addr_str(label.seg, label.off));
+        info.file_off = off;
+        info.library = !label.library.empty();
+        QStringList detail;
+        if (!label.library.empty())
+            detail << QString("library: %1").arg(qs(label.library));
+        if (!label.inferred_proto.empty())
+            detail << qs(label.inferred_proto);
+        if (!label.sig_candidates.empty()) {
+            QStringList candidates;
+            for (const std::string& c : label.sig_candidates)
+                candidates << qs(c);
+            detail << QString("library candidates: %1 (ambiguous)")
+                          .arg(candidates.join(", "));
+        }
+        info.detail = detail.join("\n");
+        out.push_back(info);
+    }
+    return out;
+}
+
+std::vector<StringInfo> Session::strings() const
+{
+    std::vector<StringInfo> out;
+    if (!result_)
+        return out;
+    // DOS-call strings, plus string data labels (e.g. const char *
+    // arguments labelled through the stack by prototype annotation)
+    std::map<uint64_t, std::pair<uint16_t, uint16_t>> found;
+    std::map<uint64_t, size_t> lengths;
+    for (const auto& [off, str] : result_->strings) {
+        found[off] = {str.seg, str.off};
+        lengths[off] = str.len;
+    }
+    for (const auto& [off, label] : result_->data)
+        if (label.is_string && !found.count(off)) {
+            found[off] = {label.seg, label.off};
+            lengths[off] = label.str_len;
+        }
+    for (const auto& [off, seg_off] : found) {
+        StringInfo info;
+        info.address = qs(bin_->addr_str(seg_off.first, seg_off.second));
+        info.file_off = off;
+        const size_t len = std::min(lengths[off], bin_->data.size() - off);
+        QString text;
+        for (size_t i = 0; i < len; ++i) {
+            const uint8_t c = bin_->data[off + i];
+            if (c == 0 || c == '$')
+                break;
+            text += (c >= 0x20 && c < 0x7f) ? QChar(c) : QChar('.');
+        }
+        info.text = text;
+        out.push_back(info);
+    }
+    return out;
+}
+
+std::vector<XrefInfo> Session::xrefs_to(uint64_t file_off) const
+{
+    std::vector<XrefInfo> out;
+    if (!result_)
+        return out;
+    if (const auto it = result_->labels.find(file_off); it != result_->labels.end())
+        for (const Analyzer::XRef& x : it->second.xref)
+            out.push_back({qs(bin_->addr_str(x.seg, x.off)), qs(x.istr), x.address});
+    if (const auto it = result_->data.find(file_off); it != result_->data.end())
+        for (const Analyzer::DataXRef& x : it->second.xref) {
+            QString what = qs(x.istr);
+            if (x.assumed)
+                what += ", DS assumed";
+            out.push_back({qs(bin_->addr_str(x.seg, x.off)), what, x.address});
+        }
+    return out;
+}
+
+QString Session::name_at(uint64_t file_off) const
+{
+    if (!result_)
+        return {};
+    if (const auto it = result_->labels.find(file_off); it != result_->labels.end())
+        return qs(label_name(*bin_, it->second));
+    if (const auto it = result_->data.find(file_off); it != result_->data.end())
+        return qs(data_label_name(*bin_, it->second));
+    return {};
+}
+
+std::optional<uint64_t> Session::offset_of_name(const QString& name) const
+{
+    if (!result_)
+        return std::nullopt;
+    if (name_map_.empty()) {
+        // Built once: the listing line map asks for every label line,
+        // and a linear scan per line is quadratic on large files.
+        for (const auto& [off, label] : result_->labels)
+            if (label.visited)
+                name_map_.emplace(qs(label_name(*bin_, label)), off);
+        for (const auto& [off, label] : result_->data)
+            name_map_.emplace(qs(data_label_name(*bin_, label)), off);
+    }
+    const auto it = name_map_.find(name);
+    return it == name_map_.end() ? std::nullopt
+                                 : std::optional<uint64_t>(it->second);
+}

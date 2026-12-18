@@ -3,6 +3,23 @@
 
 #include "utils.h"
 
+namespace {
+std::function<void(std::string_view)> output_sink;
+} // namespace
+
+void set_output_sink(std::function<void(std::string_view)> sink)
+{
+    output_sink = std::move(sink);
+}
+
+void write_output(std::string_view text, bool error)
+{
+    if (output_sink)
+        output_sink(text);
+    else
+        std::fwrite(text.data(), 1, text.size(), error ? stderr : stdout);
+}
+
 // Modified version of http://grapsus.net/blog/post/Hexadecimal-dump-in-C
 void hexdump(const Binary& b, std::span<const uint8_t> data, uint16_t seg, uint32_t off,
              bool header)

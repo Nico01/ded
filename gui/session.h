@@ -1,0 +1,103 @@
+#pragma once
+
+// One loaded file and its analysis, driven in-process through the same
+// core the CLI uses (Binary, Analyzer, Flirt, Proto, rt_print). The
+// listing text is captured through the output sink in utils.h, so it is
+// byte-identical to what the CLI prints; functions, cross-references
+// and strings come from the structured Analyzer::Result, not from
+// parsing that text.
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <map>
+#include <vector>
+
+#include <QString>
+#include <QStringList>
+
+#include "../analyzer.h"
+#include "../binary.h"
+#include "../disassembler.h"
+
+struct GuiOptions {
+    bool recursive = true;
+    bool no_unpack = false;
+    QString syntax = "intel"; // intel, masm or att
+    QStringList sig_files;
+    QStringList proto_files;
+};
+
+struct FunctionInfo {
+    QString name;
+    QString address; // segment:offset as printed
+    uint64_t file_off = 0;
+    QString detail; // library origin / inferred prototype, for the tooltip
+    bool library = false;
+};
+
+struct StringInfo {
+    QString address;
+    QString text;
+    uint64_t file_off = 0;
+};
+
+struct XrefInfo {
+    QString from; // address of the referencing instruction/pointer
+    QString what; // "call", "jmp", "read", "far pointer", ...
+    uint64_t file_off = 0;
+};
+
+class Session {
+public:
+    // Load and analyse `path`. On failure returns false and sets
+    // `error` to the core's message; the previous session is kept.
+    bool load(const QString& path, const GuiOptions& options, QString& error);
+
+    // Re-print the listing in another syntax (no re-analysis).
+    void set_syntax(const QString& syntax);
+
+    [[nodiscard]] bool loaded() const { return bin_ != nullptr; }
+    [[nodiscard]] const Binary& binary() const { return *bin_; }
+    [[nodiscard]] const Analyzer::Result *result() const
+    {
+        return result_ ? &*result_ : nullptr;
+    }
+    [[nodiscard]] const Disasm::Disassembler& disassembler() const { return *dis_; }
+
+    [[nodiscard]] const QString& path() const { return path_; }
+    [[nodiscard]] const QString& banner() const { return banner_; }
+    [[nodiscard]] const QString& listing() const { return listing_; }
+    [[nodiscard]] const QString& header() const { return header_; }
+    [[nodiscard]] const QString& stats() const { return stats_; }
+    [[nodiscard]] const GuiOptions& options() const { return options_; }
+
+    [[nodiscard]] std::vector<FunctionInfo> functions() const;
+    [[nodiscard]] std::vector<StringInfo> strings() const;
+    // Incoming references to a file offset (code label or data label).
+    [[nodiscard]] std::vector<XrefInfo> xrefs_to(uint64_t file_off) const;
+    // Name shown for a location, empty when it has none.
+    [[nodiscard]] QString name_at(uint64_t file_off) const;
+    // File offset of a label/data name as printed, when known.
+    [[nodiscard]] std::optional<uint64_t> offset_of_name(const QString& name) const;
+
+    size_t function_count = 0;
+    size_t instruction_count = 0;
+    size_t label_count = 0;
+    QString main_address; // empty when main was not recognised
+
+private:
+    void print_listing();
+
+    std::unique_ptr<Binary> bin_;
+    std::unique_ptr<Disasm::Disassembler> dis_;
+    std::optional<Analyzer::Result> result_;
+    GuiOptions options_;
+    QString path_;
+    QString banner_;
+    QString listing_;
+    QString header_;
+    QString stats_;
+    mutable std::map<QString, uint64_t> name_map_; // label/data name -> offset
+};

@@ -127,3 +127,30 @@ Note:
 #### Dependencies
 * [Capstone Engine](http://www.capstone-engine.org) >= 4.0
 * A C++26 compiler (GCC 14+ or Clang 23+)
+
+#### Graphical interface (optional)
+
+`ded-gui` is a Qt6 Widgets front end over the same analysis core,
+in-process: the listing is byte-identical to the CLI's, and functions,
+cross-references and strings come from the structured result. It has
+a searchable function list, a syntax-highlighted listing with
+clickable labels and back/forward history, a per-function
+control-flow graph tab, cross-reference and string panels, a
+synchronised hex dump, header/statistics, signature (`--sig`) and
+prototype (`--proto`) loading with re-analysis, and listing export.
+The command line tool neither needs Qt nor CMake.
+
+```
+cmake -S gui -B build-gui
+cmake --build build-gui
+./build-gui/ded-gui program.exe
+```
+
+Extra dependency: Qt6 Widgets (`qt6-base-dev` on Debian/Ubuntu). The
+GUI target is C++26 like the core; if your default compiler's C++26
+mode is incomplete, configure with a newer one, e.g.
+`-DCMAKE_CXX_COMPILER=clang++`.
+
+Headless verification hooks: `ded-gui --dump-state file` prints the
+banner and counts and exits; `ded-gui --screenshot out.png file`
+saves a window grab. Both work with `QT_QPA_PLATFORM=offscreen`.

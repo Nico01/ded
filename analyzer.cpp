@@ -110,7 +110,7 @@ void add_label(Analyzer::Result& r, csh handle, const cs_insn& insn, uint64_t fr
                uint64_t file, Analyzer::Address_type type)
 {
     auto [it, ok] = r.labels.try_emplace(
-        file, Analyzer::Address{.value = file, .seg = target.seg, .off = target.off, .type = type, .name = {}, .library = {}, .sig_candidates = {}});
+        file, Analyzer::Address{.value = file, .seg = target.seg, .off = target.off, .type = type, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}});
 
     it->second.xref.push_back(
         Analyzer::XRef{from, seg, static_cast<uint16_t>(insn.address), insn.id, cs_insn_name(handle, insn.id)});
@@ -587,7 +587,7 @@ std::pair<uint64_t, std::string> add_data_ref(Analyzer::Result& r, uint64_t targ
         target, Analyzer::DataLabel{.value = target, .seg = seg, .off = off,
                                     .name = sanitize_name(name),
                                     .assumed = xref.assumed, .is_string = is_string,
-                                    .str_len = str_len, .type_note = {}, .xref = {}});
+                                    .str_len = str_len, .type_note = {}, .type_evidence = {}, .xref = {}});
     Analyzer::DataLabel& label = it->second;
 
     if (!ok) {
@@ -939,7 +939,7 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
 
         auto [it, ok] = r.labels.try_emplace(
             file, Analyzer::Address{.value = file, .seg = seg, .off = off,
-                                    .type = Analyzer::Address_type::Handler, .name = {}, .library = {}, .sig_candidates = {}});
+                                    .type = Analyzer::Address_type::Handler, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}});
 
         if (!ok && it->second.type != Analyzer::Address_type::Start &&
             it->second.type != Analyzer::Address_type::Call)
@@ -1428,7 +1428,7 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
     Analyzer::Result r;
 
     r.labels.emplace(b.entry, Analyzer::Address{.value = b.entry, .seg = b.entry_seg,
-                                                .off = b.entry_off, .type = Analyzer::Address_type::Start, .name = {}, .library = {}, .sig_candidates = {}});
+                                                .off = b.entry_off, .type = Analyzer::Address_type::Start, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}});
     r.segs.insert(b.entry_seg);
 
     // Bytes that belong to a decoded instruction. Not vector<bool>: its
@@ -1447,7 +1447,7 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
             continue;
         auto [it, ok] = r.labels.try_emplace(
             *file, Analyzer::Address{.value = *file, .seg = e.seg, .off = e.off,
-                                     .type = Analyzer::Address_type::Call, .name = {}, .library = {}, .sig_candidates = {}});
+                                     .type = Analyzer::Address_type::Call, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}});
         if (!e.name.empty() && it->second.name.empty()) {
             // Label names must be one token
             std::string name = e.name;
@@ -1474,7 +1474,7 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
 
         auto [it, ok] = r.labels.try_emplace(
             *to, Analyzer::Address{.value = *to, .seg = target.seg, .off = target.off,
-                                   .type = Analyzer::Address_type::Call, .name = {}, .library = {}, .sig_candidates = {}});
+                                   .type = Analyzer::Address_type::Call, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}});
 
         uint16_t xseg;
         uint16_t xoff;

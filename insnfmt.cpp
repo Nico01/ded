@@ -212,6 +212,11 @@ void print_label(const Binary& b, const Analyzer::Address& a)
     using enum Analyzer::Address_type;
 
     auto library = [&] {
+        if (!a.inferred_proto.empty()) {
+            out("; inferred prototype: {}\n", a.inferred_proto);
+            for (const std::string& e : a.inferred_evidence)
+                out(";   {}\n", e);
+        }
         if (!a.library.empty())
             out("; library: {}\n", a.library);
         if (!a.sig_candidates.empty()) {
@@ -292,6 +297,8 @@ void print_data_label(const Binary& b, const Analyzer::DataLabel& a)
     out("\n; {}", data_label_name(b, a));
     if (!a.type_note.empty())
         out(" : {}", a.type_note);
+    if (!a.type_evidence.empty())
+        out(" ({})", a.type_evidence);
     print_data_xref(b, a);
     out("\n");
 }

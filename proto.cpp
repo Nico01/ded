@@ -14,6 +14,7 @@ namespace Proto {
 namespace {
 
 enum class Type {
+    Unknown,  // inference only; never in a prototype
     Void,
     Char,     // pushed as a word, like every small integer
     Int,
@@ -34,6 +35,7 @@ enum class Type {
     PtrFloat,
     PtrDouble,
     PtrPtrChar,
+    PtrStruct, // pointer to a struct: fields at nonzero offsets, kind unknown
     FuncPtr,  // code pointer: near or far with the code model
     VaList,   // a pointer-sized opaque
 };
@@ -51,6 +53,7 @@ bool is_string_ptr(Type t)
 const char *type_name(Type t)
 {
     switch (t) {
+    case Type::Unknown: return "?";
     case Type::Void: return "void";
     case Type::Char: return "char";
     case Type::Int: return "int";
@@ -71,6 +74,7 @@ const char *type_name(Type t)
     case Type::PtrFloat: return "float *";
     case Type::PtrDouble: return "double *";
     case Type::PtrPtrChar: return "char **";
+    case Type::PtrStruct: return "struct *";
     case Type::FuncPtr: return "function pointer";
     case Type::VaList: return "va_list";
     }
@@ -810,6 +814,13 @@ struct Push {
     std::optional<uint64_t> set_at; // mov/lea that loaded the value
     int set_op = -1;
     uint16_t set_value = 0;
+    // Where the pushed value came from, for type inference: a register,
+    // a stack slot ([bp+disp]), or a direct memory word ([disp] with a
+    // segment override, 0 for the default DS)
+    enum class Src { None, Imm, Reg, BpSlot, MemDirect } src = Src::None;
+    int src_reg = -1;
+    int src_disp = 0;
+    unsigned int src_seg = 0;
 };
 
 // Track register values forward over [begin, end) and evaluate the
@@ -827,10 +838,13 @@ std::vector<Push> evaluate_pushes(const Binary& b, const std::vector<Decoded>& c
             p.insn = i;
             const cs_x86_op& op = in.ops[0];
             if (op.type == X86_OP_IMM) {
+                p.src = Push::Src::Imm;
                 p.known = true;
                 p.value = static_cast<uint16_t>(op.imm);
                 p.segment = b.reloc.contains(in.addr + in.size - 2);
             } else if (op.type == X86_OP_REG && reg_index(op.reg) >= 0) {
+                p.src = Push::Src::Reg;
+                p.src_reg = reg_index(op.reg);
                 const RegVal& v = regs[reg_index(op.reg)];
                 p.known = v.known;
                 p.value = v.value;
@@ -855,6 +869,15 @@ std::vector<Push> evaluate_pushes(const Binary& b, const std::vector<Decoded>& c
                         p.value = *dgroup;
                     }
                 }
+            } else if (op.type == X86_OP_MEM && op.mem.base == X86_REG_BP &&
+                       op.mem.index == X86_REG_INVALID) {
+                p.src = Push::Src::BpSlot;
+                p.src_disp = static_cast<int>(op.mem.disp);
+            } else if (op.type == X86_OP_MEM && op.mem.base == X86_REG_INVALID &&
+                       op.mem.index == X86_REG_INVALID) {
+                p.src = Push::Src::MemDirect;
+                p.src_disp = static_cast<int>(op.mem.disp);
+                p.src_seg = op.mem.segment;
             }
             // push imm32 / push reg32 (66h prefix) is two stack words:
             // high word first, as two pushes would lay them out
@@ -1174,7 +1197,7 @@ std::optional<uint64_t> label_typed_data(const Binary& b, Analyzer::Result& r,
     auto [it, ok] = r.data.try_emplace(
         *at, Analyzer::DataLabel{.value = *at, .seg = seg, .off = off, .name = {},
                                  .assumed = assumed, .is_string = is_string,
-                                 .str_len = str_len, .type_note = {}, .xref = {}});
+                                 .str_len = str_len, .type_note = {}, .type_evidence = {}, .xref = {}});
     Analyzer::DataLabel& label = it->second;
     if (label.assumed && !assumed) {
         label.seg = seg;
@@ -1208,6 +1231,1185 @@ void add_operand_label(Analyzer::Result& r, uint64_t insn, int operand, uint16_t
     labels.push_back(Analyzer::Operand_label{operand, value, target, {}});
 }
 
+// ---- Type inference: data typing and interprocedural prototypes ----
+//
+// Level 1 annotation says what a recognised library function expects.
+// This phase propagates those types through the program:
+//
+//   level 2 (data): a prototyped return value stored to a variable
+//   types the variable (FILE * from fopen, void * from malloc); a
+//   variable passed as a typed argument is typed likewise; assignments
+//   between registers and variables propagate. Buffer sizes from
+//   memset/strncpy/fread-style counts become char[N] where established.
+//
+//   level 3 (user functions): parameter types are inferred from use
+//   inside the function (forwarded to a prototyped call, dereferenced)
+//   and from call sites (a string address or a typed variable passed);
+//   the return type from the value in AX at ret. Callback parameters
+//   come from the function-pointer prototype (qsort comparator,
+//   signal handler); main's from the startup.
+//
+// Dataflow model: per-function value tracking over the instructions the
+// traversal reached (registers reset at label joins, variable types
+// persist), iterated over the call graph to a fixpoint (bounded
+// rounds; types only merge upward or into conflict, so it terminates,
+// mutual recursion included). Every inferred type carries evidence and
+// a certain/probable flag: certain means a direct prototyped use,
+// probable a single weaker observation (a dereference, a constant).
+// Conflicting evidence makes the location unknown, with both sides
+// recorded, instead of picking one.
+//
+// Limits: aliasing through memory is not tracked (a pointer stored and
+// loaded through another pointer loses its type), indirect calls are
+// not followed, register-parameter and Pascal-convention functions get
+// no parameter inference, and struct fields are not inferred beyond a
+// struct * note.
+
+struct Arg {
+    Type type;
+    std::string name;
+    std::vector<Push> pushes; // execution order
+    bool variadic = false;
+};
+
+// One call site, collected during annotation for the inference phase.
+// A prototyped call has `proto` set and typed `args`; a call to a user
+// function has `target` set and the raw window `pushes`.
+struct CallSite {
+    size_t ci = 0;
+    const Table::Entry *proto = nullptr;
+    std::string func_name;
+    std::optional<uint64_t> target;
+    std::vector<Arg> args;
+    std::vector<Push> pushes;
+    int cleanup = -1;
+    Model model;
+    bool recovered = false;
+};
+
+// Parameter/return types a callback gets from the prototype of the
+// function it was passed to
+struct CallbackPreset {
+    std::vector<std::pair<Type, std::string>> params;
+    Type ret = Type::Void;
+    std::string evidence;
+};
+
+struct TypeState {
+    Type type = Type::Unknown;
+    bool certain = false;
+    bool conflict = false;
+    std::string evidence;
+    size_t array_size = 0;
+};
+
+bool is_int_family(Type t)
+{
+    return t == Type::Char || t == Type::Int || t == Type::UInt ||
+           t == Type::SizeT || t == Type::Long || t == Type::ULong;
+}
+
+int int_rank(Type t)
+{
+    switch (t) {
+    case Type::Char: return 1;
+    case Type::Int:
+    case Type::UInt: return 2;
+    case Type::SizeT: return 3;
+    default: return 4; // long family
+    }
+}
+
+// The least type both observations agree on, or Unknown for a conflict
+Type merge_types(Type a, Type b)
+{
+    if (a == b)
+        return a;
+    if (a == Type::Unknown)
+        return b;
+    if (b == Type::Unknown)
+        return a;
+    if (is_pointer(a) && is_pointer(b)) {
+        if (a == Type::PtrVoid || a == Type::PtrConstVoid)
+            return b;
+        if (b == Type::PtrVoid || b == Type::PtrConstVoid)
+            return a;
+        if (a == Type::PtrStruct)
+            return b;
+        if (b == Type::PtrStruct)
+            return a;
+        if ((a == Type::PtrChar && b == Type::PtrConstChar) ||
+            (a == Type::PtrConstChar && b == Type::PtrChar))
+            return Type::PtrChar;
+        if (a == Type::VaList || b == Type::VaList)
+            return Type::VaList;
+        return Type::Unknown; // FILE * vs char *: a real conflict
+    }
+    if (is_int_family(a) && is_int_family(b)) {
+        if (int_rank(a) != int_rank(b))
+            return int_rank(a) > int_rank(b) ? a : b;
+        return a == Type::ULong || b == Type::ULong ? Type::Long : Type::Int;
+    }
+    if ((a == Type::Float && b == Type::Double) ||
+        (a == Type::Double && b == Type::Float))
+        return Type::Double;
+    return Type::Unknown;
+}
+
+int type_words(Type t, const Model& m)
+{
+    return std::max(1, type_size(t, m) / 2);
+}
+
+Type pointee_type(Type t)
+{
+    switch (t) {
+    case Type::PtrChar:
+    case Type::PtrConstChar: return Type::Char;
+    case Type::PtrInt: return Type::Int;
+    case Type::PtrUInt: return Type::UInt;
+    case Type::PtrLong: return Type::Long;
+    case Type::PtrFloat: return Type::Float;
+    case Type::PtrDouble: return Type::Double;
+    case Type::PtrPtrChar: return Type::PtrChar;
+    default: return Type::Unknown;
+    }
+}
+
+struct Infer {
+    const Binary& b;
+    Analyzer::Result& r;
+    const std::vector<Decoded>& code;
+    Model model;
+    std::optional<uint16_t> dgroup;
+    const std::vector<CallSite>& sites;
+    const std::map<uint64_t, CallbackPreset>& callbacks;
+
+    Infer(const Binary& b_, Analyzer::Result& r_, const std::vector<Decoded>& code_,
+          Model model_, std::optional<uint16_t> dgroup_,
+          const std::vector<CallSite>& sites_,
+          const std::map<uint64_t, CallbackPreset>& callbacks_)
+        : b(b_), r(r_), code(code_), model(model_), dgroup(dgroup_), sites(sites_),
+          callbacks(callbacks_)
+    {
+    }
+
+    // A typed location: a global (file offset) or a stack slot of one
+    // function ([bp+disp]; parameters are the positive slots)
+    using LocKey = std::tuple<int, uint64_t, int>; // kind, file/func, disp
+    std::map<LocKey, TypeState> locs;
+    std::map<uint64_t, std::pair<uint16_t, uint16_t>> global_seg_off;
+    bool changed = false;
+    bool final_pass = false;
+
+    struct Func {
+        uint64_t entry = 0;
+        std::string name;
+        bool user = false;
+        bool scan = false;
+        bool present = false; // show an inferred prototype
+        bool is_main = false;
+        int param_base = 4;
+        std::vector<size_t> body; // instruction indices, address order
+        TypeState ret;
+        int max_param_disp = 0;   // highest parameter slot observed
+    };
+    std::map<uint64_t, Func> funcs;
+    std::map<uint64_t, const CallSite *> site_by_addr;
+    std::map<uint64_t, size_t> index_of;
+
+    static LocKey global_loc(uint64_t file) { return {0, file, 0}; }
+    static LocKey local_loc(uint64_t func, int disp) { return {1, func, disp}; }
+
+    std::string at(const Decoded& in) const
+    {
+        return b.addr_str(in.seg, in.off);
+    }
+
+    void add_evidence(TypeState& st, const std::string& evidence)
+    {
+        if (evidence.empty() || st.evidence.contains(evidence))
+            return;
+        if (st.evidence.size() > 140)
+            return;
+        if (!st.evidence.empty())
+            st.evidence += "; ";
+        st.evidence += evidence;
+    }
+
+    void merge_into(TypeState& st, Type type, bool certain, const std::string& evidence)
+    {
+        if (type == Type::Unknown || type == Type::Void || st.conflict)
+            return;
+        if (st.type == Type::Unknown) {
+            st.type = type;
+            st.certain = certain;
+            add_evidence(st, evidence);
+            changed = true;
+            return;
+        }
+        const Type merged = merge_types(st.type, type);
+        if (merged == Type::Unknown) {
+            // A probable guess yields to certain evidence, and a
+            // probable integer against a pointer is a NULL, not a
+            // conflict; the rest is a real disagreement
+            if (!certain && st.certain)
+                return;
+            if (!certain && is_int_family(type) && is_pointer(st.type))
+                return;
+            if (certain && !st.certain) {
+                st.type = type;
+                st.certain = true;
+                add_evidence(st, evidence);
+                changed = true;
+                return;
+            }
+            if (is_pointer(type) && is_int_family(st.type) && !st.certain) {
+                st.type = type;
+                st.certain = certain;
+                add_evidence(st, evidence);
+                changed = true;
+                return;
+            }
+            st.conflict = true;
+            add_evidence(st, std::format("conflicting {} vs {} ({})",
+                                         type_name(st.type), type_name(type),
+                                         evidence));
+            changed = true;
+            return;
+        }
+        // A probable observation neither refines nor adds evidence
+        // to a type already established for certain (a qsort
+        // comparator's const void * stays const void * however it is
+        // dereferenced)
+        if (!certain && st.certain)
+            return;
+        if (merged != st.type) {
+            st.type = merged;
+            changed = true;
+        }
+        if (certain && !st.certain) {
+            st.certain = true;
+            changed = true;
+        }
+        add_evidence(st, evidence);
+    }
+
+    void merge_loc(const LocKey& key, Type type, bool certain, const std::string& evidence)
+    {
+        merge_into(locs[key], type, certain, evidence);
+    }
+
+    TypeState *loc_state(const LocKey& key)
+    {
+        const auto it = locs.find(key);
+        return it == locs.end() ? nullptr : &it->second;
+    }
+
+    // An abstract register/stack value
+    struct Val {
+        Type type = Type::Unknown;
+        bool certain = false;
+        std::optional<LocKey> origin;   // loaded from this location
+        std::optional<LocKey> addr_loc; // lea/offset of this location
+        std::optional<uint32_t> constant;
+        bool segment = false;
+        std::optional<uint16_t> seg_value;
+    };
+
+    void build_functions()
+    {
+        for (size_t i = 0; i < code.size(); ++i)
+            index_of[code[i].addr] = i;
+        for (const CallSite& s : sites)
+            site_by_addr[code[s.ci].addr] = &s;
+
+        for (const auto& [addr, label] : r.labels) {
+            if (!label.visited)
+                continue;
+            const bool is_main = label.name == "main";
+            const bool user = label.library.empty() && label.sig_candidates.empty();
+            if (label.type != Analyzer::Address_type::Call &&
+                label.type != Analyzer::Address_type::Handler &&
+                label.type != Analyzer::Address_type::Start && !is_main)
+                continue;
+            Func f;
+            f.entry = addr;
+            f.name = label.name;
+            f.is_main = is_main;
+            f.user = user || is_main;
+            // The startup is scanned for evidence (it calls main) but
+            // never presented; library functions are not scanned, so
+            // their internals cannot type the program's variables
+            f.present = f.user && label.type != Analyzer::Address_type::Start;
+            f.scan = f.user || label.type == Analyzer::Address_type::Start;
+            f.param_base = model.far_code ? 6 : 4;
+            funcs[addr] = std::move(f);
+        }
+        // A far call to a function means a far return address, whatever
+        // the model said
+        for (const CallSite& s : sites)
+            if (s.target && code[s.ci].id == X86_INS_LCALL)
+                if (const auto it = funcs.find(*s.target); it != funcs.end())
+                    it->second.param_base = 6;
+
+        for (auto& [addr, f] : funcs)
+            f.body = body_of(addr);
+
+        // main's parameters come from the startup that calls it
+        for (auto& [addr, f] : funcs) {
+            if (!f.is_main)
+                continue;
+            merge_loc(local_loc(addr, f.param_base), Type::Int, true, "argc from startup");
+            merge_loc(local_loc(addr, f.param_base + 2), Type::PtrPtrChar, true,
+                      "argv from startup");
+            merge_loc(local_loc(addr, f.param_base + 4), Type::PtrPtrChar, true,
+                      "envp from startup");
+            f.max_param_disp = f.param_base + 4;
+            merge_into(f.ret, Type::Int, true, "exit code taken by startup");
+        }
+        // Callback parameters come from the function-pointer prototype
+        for (const auto& [addr, preset] : callbacks) {
+            const auto it = funcs.find(addr);
+            if (it == funcs.end())
+                continue;
+            Func& f = it->second;
+            f.user = true;
+            f.scan = true;
+            f.present = true;
+            int disp = f.param_base;
+            for (const auto& [type, name] : preset.params) {
+                merge_loc(local_loc(addr, disp), type, true, preset.evidence);
+                f.max_param_disp = std::max(f.max_param_disp, disp);
+                disp += type_words(type, model) * 2;
+            }
+            if (preset.ret != Type::Void)
+                merge_into(f.ret, preset.ret, true, preset.evidence);
+            else {
+                f.ret.type = Type::Void;
+                f.ret.certain = true;
+                add_evidence(f.ret, preset.evidence);
+            }
+        }
+    }
+
+    // Instructions reachable from an entry by fall-through and direct
+    // jumps (not calls): the function's own code, shared tails included
+    std::vector<size_t> body_of(uint64_t entry)
+    {
+        std::vector<size_t> body;
+        const auto start = index_of.find(entry);
+        if (start == index_of.end())
+            return body;
+        std::set<size_t> seen;
+        std::vector<size_t> work{start->second};
+        while (!work.empty()) {
+            const size_t i = work.back();
+            work.pop_back();
+            if (!seen.insert(i).second)
+                continue;
+            body.push_back(i);
+            const Decoded& in = code[i];
+            const bool fall = i + 1 < code.size() &&
+                              code[i + 1].addr == in.addr + in.size;
+            auto jump_target = [&]() -> std::optional<size_t> {
+                std::optional<uint64_t> file;
+                if ((in.id == X86_INS_JMP || in.mnemonic.starts_with('j') ||
+                     in.mnemonic.starts_with("loop")) &&
+                    in.ops.size() == 1 && in.ops[0].type == X86_OP_IMM)
+                    file = b.to_file(in.seg, static_cast<uint16_t>(in.ops[0].imm));
+                else if (in.id == X86_INS_LJMP && in.ops.size() == 2 &&
+                         in.ops[0].type == X86_OP_IMM && in.ops[1].type == X86_OP_IMM)
+                    file = b.to_file(static_cast<uint16_t>(in.ops[0].imm),
+                                     static_cast<uint16_t>(in.ops[1].imm));
+                if (!file)
+                    return std::nullopt;
+                const auto it = index_of.find(*file);
+                return it == index_of.end() ? std::nullopt
+                                            : std::optional<size_t>{it->second};
+            };
+            const bool is_jump = in.id == X86_INS_JMP || in.id == X86_INS_LJMP ||
+                                 in.mnemonic.starts_with('j') ||
+                                 in.mnemonic.starts_with("loop");
+            if (in.id == X86_INS_RET || in.id == X86_INS_RETF)
+                continue;
+            if (const auto it = r.code.find(in.addr);
+                it != r.code.end() && it->second.exit)
+                continue;
+            if (is_jump) {
+                if (const auto t = jump_target())
+                    work.push_back(*t);
+                if (in.id != X86_INS_JMP && in.id != X86_INS_LJMP && fall)
+                    work.push_back(i + 1);
+                continue;
+            }
+            if (fall)
+                work.push_back(i + 1);
+        }
+        std::ranges::sort(body, {}, [&](size_t i) { return code[i].addr; });
+        return body;
+    }
+
+    // Resolve a memory operand to a location, when it names one
+    struct MemRef {
+        std::optional<LocKey> loc;
+        int base_reg = -1; // dereference through this register
+        int disp = 0;
+        int size = 2;
+    };
+
+    MemRef mem_ref(const cs_x86_op& op, const Decoded& in, uint64_t func,
+                   std::optional<uint16_t> ds_seg, std::optional<uint16_t> es_seg)
+    {
+        MemRef m;
+        m.size = op.size;
+        m.disp = static_cast<int>(op.mem.disp);
+        if (op.mem.base == X86_REG_BP && op.mem.index == X86_REG_INVALID) {
+            m.loc = local_loc(func, m.disp);
+            return m;
+        }
+        if (op.mem.base == X86_REG_INVALID && op.mem.index == X86_REG_INVALID) {
+            std::optional<uint16_t> seg;
+            switch (op.mem.segment) {
+            case X86_REG_CS: seg = in.seg; break;
+            case X86_REG_ES: seg = es_seg; break;
+            case X86_REG_SS: break;
+            default: seg = ds_seg ? ds_seg : dgroup; break;
+            }
+            if (seg) {
+                if (const auto file = b.to_file(*seg, static_cast<uint16_t>(m.disp))) {
+                    m.loc = global_loc(*file);
+                    global_seg_off.try_emplace(
+                        *file, std::pair{*seg, static_cast<uint16_t>(m.disp)});
+                }
+            }
+            return m;
+        }
+        m.base_reg = reg_index(op.mem.base);
+        if (m.base_reg < 0)
+            m.base_reg = reg_index(op.mem.index);
+        return m;
+    }
+
+    // Evidence that a register holds a pointer, from dereferencing it
+    void deref_evidence(Val& v, const MemRef& m, const Decoded& in)
+    {
+        Type ptr = Type::PtrStruct;
+        if (m.disp == 0 && m.size == 1)
+            ptr = Type::PtrChar;
+        else if (m.disp == 0 && m.size == 2)
+            ptr = Type::PtrInt;
+        else if (m.disp == 0 && m.size == 4)
+            ptr = Type::PtrLong;
+        if (v.type == Type::Unknown) {
+            v.type = ptr;
+            v.certain = false;
+        }
+        if (v.origin)
+            merge_loc(*v.origin, ptr, false,
+                      std::format("dereferenced at {}", at(in)));
+    }
+
+    void scan(Func& f)
+    {
+        std::array<Val, 8> regs{};
+        std::optional<uint16_t> ds_seg = dgroup;
+        std::optional<uint16_t> es_seg;
+        std::vector<Val> stack;
+        std::set<int> noted_locals;
+
+        auto note_local = [&](const Decoded& in, int disp, bool store) {
+            if (!final_pass || disp >= 0)
+                return;
+            const TypeState *st = loc_state(local_loc(f.entry, disp));
+            if (!st || (st->type == Type::Unknown && st->array_size == 0) ||
+                st->conflict)
+                return;
+            if (!store && !noted_locals.insert(disp).second)
+                return;
+            append_note(r.code[in.addr],
+                        std::format("[bp{:+d}]: {}{}", disp,
+                                    st->array_size != 0
+                                        ? std::format("char[{}]", st->array_size)
+                                        : std::string{type_name(st->type)},
+                                    st->certain ? "" : " (probable)"));
+        };
+
+        for (const size_t idx : f.body) {
+            const Decoded& in = code[idx];
+            if (in.addr != f.entry && r.labels.contains(in.addr)) {
+                regs = {};
+                stack.clear();
+                ds_seg = dgroup;
+                es_seg.reset();
+            }
+
+            auto load = [&](const cs_x86_op& op) -> Val {
+                Val v;
+                if (op.type == X86_OP_IMM) {
+                    v.constant = static_cast<uint32_t>(op.imm);
+                    if (b.reloc.contains(in.addr + in.size - 2)) {
+                        v.segment = true;
+                        v.seg_value = static_cast<uint16_t>(op.imm);
+                    }
+                    return v;
+                }
+                if (op.type == X86_OP_REG) {
+                    if (reg_index(op.reg) >= 0)
+                        return regs[reg_index(op.reg)];
+                    if (op.reg == X86_REG_DS || op.reg == X86_REG_ES ||
+                        op.reg == X86_REG_CS || op.reg == X86_REG_SS) {
+                        v.segment = true;
+                        if (op.reg == X86_REG_CS)
+                            v.seg_value = in.seg;
+                        else if (op.reg == X86_REG_DS)
+                            v.seg_value = ds_seg;
+                        else if (op.reg == X86_REG_ES)
+                            v.seg_value = es_seg;
+                    }
+                    return v;
+                }
+                if (op.type == X86_OP_MEM) {
+                    MemRef m = mem_ref(op, in, f.entry, ds_seg, es_seg);
+                    if (m.loc) {
+                        v.origin = m.loc;
+                        if (const TypeState *st = loc_state(*m.loc);
+                            st && !st->conflict) {
+                            v.type = st->type;
+                            v.certain = st->certain;
+                        }
+                        if (std::get<0>(*m.loc) == 1) {
+                            const int disp = std::get<2>(*m.loc);
+                            if (disp >= f.param_base)
+                                f.max_param_disp = std::max(f.max_param_disp, disp);
+                            note_local(in, disp, false);
+                        }
+                        return v;
+                    }
+                    if (m.base_reg >= 0) {
+                        Val& base = regs[m.base_reg];
+                        deref_evidence(base, m, in);
+                        v.type = pointee_type(base.type);
+                        v.certain = base.certain;
+                        return v;
+                    }
+                }
+                return v;
+            };
+
+            auto store = [&](const cs_x86_op& op, const Val& v,
+                             const std::string& evidence) {
+                if (op.type == X86_OP_REG && reg_index(op.reg) >= 0) {
+                    regs[reg_index(op.reg)] = v;
+                    return;
+                }
+                if (op.type == X86_OP_REG &&
+                    (op.reg == X86_REG_DS || op.reg == X86_REG_ES)) {
+                    if (op.reg == X86_REG_DS)
+                        ds_seg = v.seg_value;
+                    else
+                        es_seg = v.seg_value;
+                    return;
+                }
+                if (op.type != X86_OP_MEM)
+                    return;
+                MemRef m = mem_ref(op, in, f.entry, ds_seg, es_seg);
+                if (m.loc) {
+                    if (v.type != Type::Unknown)
+                        merge_loc(*m.loc, v.type, v.certain, evidence);
+                    else if (v.addr_loc && std::get<0>(*v.addr_loc) == 0) {
+                        // Storing the address of a string/variable
+                        const uint64_t file = std::get<1>(*v.addr_loc);
+                        if (r.strings.contains(file))
+                            merge_loc(*m.loc, Type::PtrConstChar, true, evidence);
+                        else if (const TypeState *st = loc_state(*v.addr_loc);
+                                 st && st->type == Type::Char)
+                            merge_loc(*m.loc, Type::PtrChar, st->certain, evidence);
+                    } else if (v.constant && dgroup && op.size == 2) {
+                        if (string_at(b, r, *dgroup,
+                                      static_cast<uint16_t>(*v.constant)))
+                            merge_loc(*m.loc, Type::PtrConstChar, false, evidence);
+                    }
+                    if (std::get<0>(*m.loc) == 1) {
+                        const int disp = std::get<2>(*m.loc);
+                        if (disp >= f.param_base)
+                            f.max_param_disp = std::max(f.max_param_disp, disp);
+                        note_local(in, disp, true);
+                    }
+                    return;
+                }
+                if (m.base_reg >= 0)
+                    deref_evidence(regs[m.base_reg], m, in);
+            };
+
+            const auto& ops = in.ops;
+            if ((in.id == X86_INS_MOV || in.id == X86_INS_MOVZX ||
+                 in.id == X86_INS_MOVSX) &&
+                ops.size() == 2) {
+                Val v = load(ops[1]);
+                if (ops[0].type == X86_OP_REG && ops[0].size == 1) {
+                    // Byte register write: the word register now holds a
+                    // char-ish value, origin lost
+                    static const std::map<unsigned int, int> byte_reg{
+                        {X86_REG_AL, 0}, {X86_REG_AH, 0}, {X86_REG_CL, 1},
+                        {X86_REG_CH, 1}, {X86_REG_DL, 2}, {X86_REG_DH, 2},
+                        {X86_REG_BL, 3}, {X86_REG_BH, 3}};
+                    if (const auto it = byte_reg.find(ops[0].reg); it != byte_reg.end()) {
+                        Val bv;
+                        bv.type = Type::Char;
+                        bv.certain = false;
+                        bv.constant = v.constant;
+                        regs[it->second] = bv;
+                    }
+                    continue;
+                }
+                store(ops[0], v, std::format("stored at {}", at(in)));
+                continue;
+            }
+            if (in.id == X86_INS_LEA && ops.size() == 2 &&
+                ops[0].type == X86_OP_REG && reg_index(ops[0].reg) >= 0 &&
+                ops[1].type == X86_OP_MEM) {
+                Val v;
+                MemRef m = mem_ref(ops[1], in, f.entry, ds_seg, es_seg);
+                if (m.loc) {
+                    v.addr_loc = m.loc;
+                    if (std::get<0>(*m.loc) == 1)
+                        note_local(in, std::get<2>(*m.loc), false);
+                    if (const TypeState *st = loc_state(*m.loc);
+                        st && st->type == Type::Char)
+                        v.type = Type::PtrChar;
+                    else if (std::get<0>(*m.loc) == 0 &&
+                             r.strings.contains(std::get<1>(*m.loc)))
+                        v.type = Type::PtrConstChar;
+                    v.certain = v.type != Type::Unknown;
+                } else if (m.base_reg >= 0) {
+                    v = regs[m.base_reg]; // pointer arithmetic keeps type
+                    v.origin.reset();
+                    if (v.addr_loc && std::get<0>(*v.addr_loc) == 0 && m.disp != 0)
+                        v.addr_loc = global_loc(
+                            static_cast<uint64_t>(std::get<1>(*v.addr_loc) + m.disp));
+                }
+                regs[reg_index(ops[0].reg)] = v;
+                continue;
+            }
+            if (in.id == X86_INS_PUSH && ops.size() == 1) {
+                stack.push_back(load(ops[0]));
+                continue;
+            }
+            if (in.id == X86_INS_POP && ops.size() == 1) {
+                Val v;
+                if (!stack.empty()) {
+                    v = stack.back();
+                    stack.pop_back();
+                }
+                store(ops[0], v, std::format("stored at {}", at(in)));
+                continue;
+            }
+            if (in.id == X86_INS_XCHG && ops.size() == 2) {
+                Val a = load(ops[0]);
+                Val c = load(ops[1]);
+                store(ops[0], c, std::format("stored at {}", at(in)));
+                store(ops[1], a, std::format("stored at {}", at(in)));
+                continue;
+            }
+            if ((in.id == X86_INS_ADD || in.id == X86_INS_SUB) && ops.size() == 2 &&
+                ops[0].type == X86_OP_REG && reg_index(ops[0].reg) >= 0) {
+                Val& dst = regs[reg_index(ops[0].reg)];
+                Val src = load(ops[1]);
+                if (dst.type == Type::Unknown && is_pointer(src.type) &&
+                    in.id == X86_INS_ADD) {
+                    dst = src;
+                    dst.origin.reset();
+                } else if (dst.constant && src.constant) {
+                    dst.constant = in.id == X86_INS_ADD
+                                       ? *dst.constant + *src.constant
+                                       : *dst.constant - *src.constant;
+                } else {
+                    dst.constant.reset();
+                    dst.addr_loc.reset();
+                }
+                continue;
+            }
+            if ((in.id == X86_INS_INC || in.id == X86_INS_DEC) && ops.size() == 1 &&
+                ops[0].type == X86_OP_REG && reg_index(ops[0].reg) >= 0) {
+                Val& v = regs[reg_index(ops[0].reg)];
+                if (v.constant)
+                    v.constant = *v.constant + (in.id == X86_INS_INC ? 1u : ~0u);
+                continue;
+            }
+            if (in.id == X86_INS_XOR && ops.size() == 2 &&
+                ops[0].type == X86_OP_REG && ops[1].type == X86_OP_REG &&
+                ops[0].reg == ops[1].reg && reg_index(ops[0].reg) >= 0) {
+                Val v;
+                v.constant = 0;
+                regs[reg_index(ops[0].reg)] = v;
+                continue;
+            }
+            if (in.id == X86_INS_CMP || in.id == X86_INS_TEST) {
+                for (const cs_x86_op& op : ops)
+                    if (op.type == X86_OP_MEM)
+                        (void)load(op); // dereference evidence
+                continue;
+            }
+            if (in.id == X86_INS_CALL || in.id == X86_INS_LCALL) {
+                handle_call(f, in, regs, stack);
+                stack.clear();
+                continue;
+            }
+            if (in.id == X86_INS_RET || in.id == X86_INS_RETF) {
+                const Val& ax = regs[0];
+                if (ax.type != Type::Unknown)
+                    merge_into(f.ret, ax.type, ax.certain,
+                               std::format("returned at {}", at(in)));
+                else if (ax.addr_loc && std::get<0>(*ax.addr_loc) == 0 &&
+                         r.strings.contains(std::get<1>(*ax.addr_loc)))
+                    merge_into(f.ret, Type::PtrConstChar, true,
+                               std::format("string returned at {}", at(in)));
+                else if (ax.constant)
+                    merge_into(f.ret, Type::Int, false,
+                               std::format("constant returned at {}", at(in)));
+                continue;
+            }
+            if (in.id == X86_INS_INT) {
+                regs[0] = Val{};
+                continue;
+            }
+            // Anything else writing a register makes it unknown;
+            // memory writes through a register are dereference evidence
+            for (const cs_x86_op& op : ops) {
+                if (op.type == X86_OP_MEM && (op.access & CS_AC_WRITE)) {
+                    MemRef m = mem_ref(op, in, f.entry, ds_seg, es_seg);
+                    if (m.base_reg >= 0)
+                        deref_evidence(regs[m.base_reg], m, in);
+                }
+                if (op.type == X86_OP_REG && (op.access & CS_AC_WRITE) &&
+                    reg_index(op.reg) >= 0)
+                    regs[reg_index(op.reg)] = Val{};
+            }
+        }
+    }
+
+    // The location an argument value came from, and its abstract value:
+    // from the scan stack when it lines up, else from the push source
+    std::optional<LocKey> arg_loc(Func& f, const Push& p, const Val *stack_val)
+    {
+        if (stack_val) {
+            if (stack_val->origin)
+                return stack_val->origin;
+            if (stack_val->addr_loc)
+                return stack_val->addr_loc;
+        }
+        if (p.src == Push::Src::BpSlot)
+            return local_loc(f.entry, p.src_disp);
+        if (p.src == Push::Src::MemDirect) {
+            std::optional<uint16_t> seg;
+            if (p.src_seg == X86_REG_CS)
+                seg = code[p.insn].seg;
+            else if (p.src_seg == 0 || p.src_seg == X86_REG_DS)
+                seg = dgroup;
+            if (seg)
+                if (const auto file = b.to_file(*seg, static_cast<uint16_t>(p.src_disp))) {
+                    global_seg_off.try_emplace(
+                        *file, std::pair{*seg, static_cast<uint16_t>(p.src_disp)});
+                    return global_loc(*file);
+                }
+        }
+        return std::nullopt;
+    }
+
+    void handle_call(Func& f, const Decoded& in, std::array<Val, 8>& regs,
+                     const std::vector<Val>& stack)
+    {
+        const auto sit = site_by_addr.find(in.addr);
+        const CallSite *site = sit == site_by_addr.end() ? nullptr : sit->second;
+        // Caller-saved registers die at every call; BX/SI/DI are
+        // preserved by the Borland/Microsoft conventions
+        auto clobber = [&] {
+            regs[0] = Val{};
+            regs[1] = Val{};
+            regs[2] = Val{};
+        };
+        if (!site) {
+            clobber();
+            return;
+        }
+
+        if (site->proto) {
+            // Argument words on the scan stack, top = first parameter
+            size_t total_words = 0;
+            for (const Arg& arg : site->args)
+                total_words += arg.pushes.size();
+            const bool stack_ok = stack.size() >= total_words && total_words > 0;
+            size_t consumed = 0; // words from the top
+            std::map<std::string, std::optional<LocKey>> arg_locs;
+            std::map<std::string, std::optional<uint32_t>> arg_consts;
+            for (const Arg& arg : site->args) {
+                const Push& off_push = arg.pushes.back();
+                const Val *sv = nullptr;
+                if (stack_ok)
+                    sv = &stack[stack.size() - 1 - consumed];
+                consumed += arg.pushes.size();
+                const std::optional<LocKey> loc = arg_loc(f, off_push, sv);
+                arg_locs[arg.name] = loc;
+                if (sv && sv->constant)
+                    arg_consts[arg.name] = sv->constant;
+                else if (off_push.known)
+                    arg_consts[arg.name] = off_push.value;
+                if (!loc)
+                    continue;
+                const bool address_of = sv && sv->addr_loc && sv->addr_loc == loc &&
+                                        !sv->origin;
+                if (address_of && std::get<0>(*loc) == 1) {
+                    // &local passed as char * etc: the local is the
+                    // pointee, not the pointer
+                    if (const Type pointee = pointee_type(arg.type);
+                        pointee != Type::Unknown)
+                        merge_loc(*loc, pointee, true,
+                                  std::format("address passed to _{} {} at {}",
+                                              strip_underscores(site->func_name),
+                                              arg.name, at(in)));
+                } else if (address_of && std::get<0>(*loc) == 0) {
+                    // Global buffer/string: type recorded on its label
+                    // by annotation; refine here for buffers
+                    if (arg.type == Type::PtrChar || arg.type == Type::PtrVoid)
+                        merge_loc(*loc, Type::Char, true,
+                                  std::format("buffer passed to _{} {} at {}",
+                                              strip_underscores(site->func_name),
+                                              arg.name, at(in)));
+                } else {
+                    merge_loc(*loc, arg.type, true,
+                              std::format("passed to _{} {} at {}",
+                                          strip_underscores(site->func_name),
+                                          arg.name, at(in)));
+                }
+            }
+            buffer_size(site, arg_locs, arg_consts, in);
+            clobber();
+            if (site->proto->ret != Type::Void) {
+                Val v;
+                v.type = site->proto->ret;
+                v.certain = true;
+                regs[0] = v;
+                if (type_size(site->proto->ret, site->model) >= 4)
+                    regs[2] = v; // DX:AX pair
+            }
+            return;
+        }
+
+        if (site->target) {
+            const auto fit = funcs.find(*site->target);
+            if (fit != funcs.end() && fit->second.user) {
+                Func& callee = fit->second;
+                size_t words = site->pushes.size();
+                if (site->cleanup >= 0)
+                    words = std::min(words, static_cast<size_t>(site->cleanup) / 2);
+                else {
+                    // Without a cleanup the earliest pushes may be
+                    // saved registers, not arguments; they sit below
+                    // the arguments, so dropping them keeps the stack
+                    // offsets of the rest
+                    while (words > 0) {
+                        const Push& first = site->pushes[site->pushes.size() - words];
+                        if (first.src != Push::Src::Reg || first.known ||
+                            (first.src_reg != 3 && first.src_reg != 5 &&
+                             first.src_reg != 6 && first.src_reg != 7))
+                            break;
+                        --words;
+                    }
+                }
+                const bool stack_ok = stack.size() >= words && words > 0;
+                for (size_t i = 0; i < words; ++i) {
+                    // Execution order: the last push is the first
+                    // argument word, at the lowest parameter slot
+                    const Push& p = site->pushes[site->pushes.size() - words + i];
+                    const size_t stack_off = words - 1 - i;
+                    const int disp = callee.param_base +
+                                     static_cast<int>(stack_off) * 2;
+                    if (site->cleanup >= 0)
+                        callee.max_param_disp = std::max(callee.max_param_disp, disp);
+                    const Val *sv = stack_ok ? &stack[stack.size() - 1 - stack_off]
+                                             : nullptr;
+                    const std::optional<LocKey> loc = arg_loc(f, p, sv);
+                    const LocKey param = local_loc(callee.entry, disp);
+                    // Source type -> parameter type
+                    Type src_type = Type::Unknown;
+                    bool src_certain = false;
+                    if (sv && sv->type != Type::Unknown) {
+                        src_type = sv->type;
+                        src_certain = sv->certain;
+                    } else if (loc) {
+                        if (const TypeState *st = loc_state(*loc);
+                            st && !st->conflict) {
+                            src_type = st->type;
+                            src_certain = st->certain;
+                        }
+                    }
+                    if (src_type == Type::Unknown && p.known && dgroup &&
+                        string_at(b, r, *dgroup, p.value)) {
+                        src_type = Type::PtrConstChar;
+                        src_certain = true;
+                    }
+                    if (src_type != Type::Unknown) {
+                        callee.max_param_disp = std::max(callee.max_param_disp, disp);
+                        merge_loc(param, src_type, src_certain,
+                                  std::format("passed at {}", at(in)));
+                    }
+                    // Parameter type -> source location type
+                    if (loc) {
+                        if (const TypeState *st = loc_state(param);
+                            st && st->type != Type::Unknown && !st->conflict)
+                            merge_loc(*loc, st->type, st->certain,
+                                      std::format("passed as parameter at {}",
+                                                  at(in)));
+                    }
+                }
+                clobber();
+                if (callee.ret.type != Type::Unknown && !callee.ret.conflict) {
+                    Val v;
+                    v.type = callee.ret.type;
+                    v.certain = callee.ret.certain;
+                    regs[0] = v;
+                    if (type_size(v.type, model) >= 4)
+                        regs[2] = v;
+                }
+                return;
+            }
+        }
+        clobber();
+    }
+
+    // char[N] from a counted buffer operation with a constant count
+    void buffer_size(const CallSite *site,
+                     const std::map<std::string, std::optional<LocKey>>& arg_locs,
+                     const std::map<std::string, std::optional<uint32_t>>& arg_consts,
+                     const Decoded& in)
+    {
+        const std::string name = strip_underscores(site->func_name);
+        const auto loc_of = [&](const char *arg) -> std::optional<LocKey> {
+            const auto it = arg_locs.find(arg);
+            return it == arg_locs.end() ? std::nullopt : it->second;
+        };
+        const auto const_of = [&](const char *arg) -> std::optional<uint32_t> {
+            const auto it = arg_consts.find(arg);
+            return it == arg_consts.end() ? std::nullopt : it->second;
+        };
+        std::optional<LocKey> dest;
+        std::optional<uint32_t> size;
+        if (name == "memset" || name == "memcpy" || name == "memmove") {
+            dest = loc_of("dest");
+            if (!dest)
+                dest = loc_of("ptr");
+            size = const_of("n");
+        } else if (name == "strncpy" || name == "strncat") {
+            dest = loc_of("dest");
+            size = const_of("n");
+        } else if (name == "fgets") {
+            dest = loc_of("buf");
+            size = const_of("size");
+        } else if (name == "snprintf" || name == "strftime") {
+            dest = loc_of("buf");
+            size = const_of("size");
+        } else if (name == "fread" || name == "fwrite") {
+            dest = loc_of("ptr");
+            if (const auto s = const_of("size"); s && const_of("n"))
+                size = *s * *const_of("n");
+        } else if (name == "read" || name == "write") {
+            dest = loc_of("buf");
+            size = const_of("count");
+        }
+        if (!dest || !size || *size == 0 || *size > 0x10000)
+            return;
+        TypeState& st = locs[*dest];
+        if (st.array_size == 0) {
+            st.array_size = *size;
+            add_evidence(st, std::format("char[{}] from _{} at {}", *size, name, at(in)));
+            changed = true;
+        }
+    }
+
+    void run()
+    {
+        build_functions();
+        for (int round = 0; round < 10; ++round) {
+            changed = false;
+            for (auto& [addr, f] : funcs)
+                if (f.scan)
+                    scan(f);
+            if (!changed)
+                break;
+        }
+        final_pass = true;
+        for (auto& [addr, f] : funcs)
+            if (f.user)
+                scan(f);
+        present();
+    }
+
+    void present()
+    {
+        r.infer_used = true;
+        // Globals: type on the data label, creating the label when the
+        // location was only found through inference
+        for (const auto& [key, st] : locs) {
+            if (std::get<0>(key) != 0)
+                continue;
+            if (st.type == Type::Unknown && !st.conflict && st.array_size == 0)
+                continue;
+            const uint64_t file = std::get<1>(key);
+            if (file < b.image || file >= b.fsize() || in_code(r, file, 1))
+                continue;
+            ++r.infer_vars;
+            if (st.conflict)
+                ++r.infer_conflicts;
+            std::string note;
+            if (st.conflict)
+                note = "conflicting types";
+            else if (st.array_size != 0 &&
+                     (st.type == Type::Char || st.type == Type::PtrChar ||
+                      st.type == Type::PtrVoid || st.type == Type::Unknown))
+                note = std::format("char[{}]", st.array_size);
+            else
+                note = type_name(st.type);
+            const auto it = r.data.find(file);
+            if (it != r.data.end()) {
+                Analyzer::DataLabel& label = it->second;
+                // A specific inferred type replaces a generic
+                // annotation type; a string keeps its const char *
+                if (label.type_note.empty() || label.type_note == "void *" ||
+                    label.type_note == "const void *" || st.conflict)
+                    label.type_note = note;
+                if (label.type_evidence.empty())
+                    label.type_evidence = st.evidence;
+            } else if (const auto so = global_seg_off.find(file);
+                       so != global_seg_off.end()) {
+                label_typed_data(b, r, so->second.first, so->second.second,
+                                 st.type == Type::Unknown ? Type::PtrVoid : st.type,
+                                 "inference", code.empty() ? Decoded{} : code.front(), false, false, 0);
+                if (const auto lit = r.data.find(file); lit != r.data.end()) {
+                    lit->second.type_note = note;
+                    lit->second.type_evidence = st.evidence;
+                    // The synthetic xref from label_typed_data would
+                    // claim a call that never happened
+                    lit->second.xref.clear();
+                }
+            }
+        }
+        // Locals counted, conflicts counted
+        for (const auto& [key, st] : locs) {
+            if (std::get<0>(key) != 1)
+                continue;
+            const int disp = std::get<2>(key);
+            if (disp == 0 || disp == 2)
+                continue; // saved BP / return address
+            if (st.type != Type::Unknown || st.conflict || st.array_size != 0)
+                ++r.infer_vars;
+            if (st.conflict)
+                ++r.infer_conflicts;
+        }
+
+        for (auto& [addr, f] : funcs) {
+            if (!f.present)
+                continue;
+            const auto label_it = r.labels.find(addr);
+            if (label_it == r.labels.end())
+                continue;
+            Analyzer::Address& label = label_it->second;
+            // Parameter slots, grouped by type size
+            struct ParamOut {
+                std::string text;
+                std::string evidence;
+                bool certain;
+            };
+            std::vector<ParamOut> params;
+            bool any_certain = f.ret.certain && f.ret.type != Type::Unknown;
+            bool any_typed = f.ret.type != Type::Unknown;
+            int argn = 0;
+            for (int disp = f.param_base; disp <= f.max_param_disp;) {
+                ++argn;
+                const TypeState *st = loc_state(local_loc(addr, disp));
+                std::string name = std::format("arg{}", argn);
+                if (f.is_main)
+                    name = argn == 1 ? "argc" : argn == 2 ? "argv" : "envp";
+                if (const auto cb = callbacks.find(addr);
+                    cb != callbacks.end() &&
+                    static_cast<size_t>(argn) <= cb->second.params.size())
+                    name = cb->second.params[argn - 1].second;
+                if (st && st->conflict) {
+                    params.push_back({std::format("? {}", name),
+                                      std::format("{}: conflicting ({})", name,
+                                                  st->evidence),
+                                      false});
+                    disp += 2;
+                    continue;
+                }
+                if (!st || st->type == Type::Unknown) {
+                    params.push_back({std::format("int? {}", name),
+                                      std::format("{}: untyped word", name), false});
+                    disp += 2;
+                    continue;
+                }
+                any_typed = true;
+                any_certain = any_certain || st->certain;
+                params.push_back(
+                    {std::format("{}{} {}", type_name(st->type),
+                                 st->certain ? "" : "?", name),
+                     std::format("{}: {}{} ({})", name, type_name(st->type),
+                                 st->certain ? "" : ", probable", st->evidence),
+                     st->certain});
+                disp += type_words(st->type, model) * 2;
+            }
+            if (!any_typed && params.empty())
+                continue;
+            if (!any_typed)
+                continue; // only untyped words: nothing established
+            std::string ret_text;
+            std::string ret_evidence;
+            if (f.ret.conflict) {
+                ret_text = "?";
+                ret_evidence = std::format("return: conflicting ({})", f.ret.evidence);
+            } else if (f.ret.type != Type::Unknown) {
+                ret_text = f.ret.type == Type::Void
+                               ? "void"
+                               : std::format("{}{}", type_name(f.ret.type),
+                                             f.ret.certain ? "" : "?");
+                ret_evidence = std::format("return: {}{} ({})",
+                                           type_name(f.ret.type),
+                                           f.ret.certain ? "" : ", probable",
+                                           f.ret.evidence);
+            } else {
+                ret_text = "int?";
+                ret_evidence = "return: untyped";
+            }
+            std::string proto = std::format("{} {}(", ret_text,
+                                            label.name.empty()
+                                                ? std::format("sub_{}", b.addr_str(label.seg, label.off))
+                                                : label.name);
+            for (size_t i = 0; i < params.size(); ++i)
+                proto += (i ? ", " : "") + params[i].text;
+            if (params.empty())
+                proto += "void";
+            proto += ")";
+            if (!any_certain)
+                proto += " (probable)";
+            label.inferred_proto = proto;
+            for (const ParamOut& p : params)
+                label.inferred_evidence.push_back(p.evidence);
+            label.inferred_evidence.push_back(ret_evidence);
+            ++r.infer_funcs;
+        }
+    }
+};
+
+void infer_types(const Binary& b, Analyzer::Result& r,
+                 const std::vector<Decoded>& code, const Model& model,
+                 std::optional<uint16_t> dgroup,
+                 const std::vector<CallSite>& sites,
+                 const std::map<uint64_t, CallbackPreset>& callbacks)
+{
+    Infer infer{b, r, code, model, dgroup, sites, callbacks};
+    infer.run();
+}
+
 } // namespace
 
 std::vector<Binary::SeedEntry> annotate(const Binary& b, const Disasm::Disassembler& d,
@@ -1225,6 +2427,10 @@ std::vector<Binary::SeedEntry> annotate(const Binary& b, const Disasm::Disassemb
     r.proto_model = std::format("{} data pointers, {} code pointers ({})",
                                 model.far_data ? "far" : "near",
                                 model.far_code ? "far" : "near", model.source);
+
+    // Call sites and callback presets collected for type inference
+    std::vector<CallSite> sites;
+    std::map<uint64_t, CallbackPreset> callbacks;
 
     const auto lookup = [&](const std::string& label_name) -> const Table::Entry * {
         std::string name = strip_underscores(label_name);
@@ -1278,8 +2484,26 @@ std::vector<Binary::SeedEntry> annotate(const Binary& b, const Disasm::Disassemb
                         func_name = *name;
                 }
         }
-        if (!proto)
+        if (!proto) {
+            // A call to a user function: no annotation, but the site
+            // feeds interprocedural inference
+            if (target_file) {
+                const auto label = r.labels.find(*target_file);
+                if (label != r.labels.end() && label->second.visited &&
+                    label->second.library.empty() &&
+                    label->second.sig_candidates.empty() &&
+                    (label->second.type == Analyzer::Address_type::Call ||
+                     label->second.type == Analyzer::Address_type::Handler ||
+                     label->second.name == "main")) {
+                    const size_t begin = window_begin(r, code, ci);
+                    sites.push_back(CallSite{
+                        ci, nullptr, label->second.name, target_file, {},
+                        evaluate_pushes(b, code, begin, ci, call.seg, dgroup),
+                        cleanup_bytes(code, ci), model, true});
+                }
+            }
             continue;
+        }
 
         Analyzer::Insn& call_insn = r.code[call.addr];
         const size_t begin = window_begin(r, code, ci);
@@ -1288,12 +2512,6 @@ std::vector<Binary::SeedEntry> annotate(const Binary& b, const Disasm::Disassemb
 
         // Fixed parameters consume pushes from the top of the stack
         // down. A far pointer is two pushes, segment first.
-        struct Arg {
-            Type type;
-            std::string name;
-            std::vector<Push> pushes; // execution order
-            bool variadic = false;
-        };
         std::vector<Arg> args;
         // The pushes and the cleanup can overrule the model for this
         // call: a cleanup larger than the near-pointer argument bytes
@@ -1414,6 +2632,8 @@ std::vector<Binary::SeedEntry> annotate(const Binary& b, const Disasm::Disassemb
             append_note(call_insn, std::format("prototype: {}; arguments not recovered",
                                                prototype_text(*proto)));
             ++r.proto_unresolved;
+            sites.push_back(CallSite{ci, proto, func_name, target_file, {},
+                                     pushes, cleanup, call_model, false});
             continue;
         }
 
@@ -1501,6 +2721,27 @@ std::vector<Binary::SeedEntry> annotate(const Binary& b, const Disasm::Disassemb
                                                                           func_name, arg.name)});
                         labelled = at;
                         value_text = std::format(" = {}", b.addr_str(*seg, off_push.value));
+                        // The callback's own prototype, for inference
+                        const std::string base = strip_underscores(func_name);
+                        CallbackPreset preset;
+                        preset.evidence =
+                            std::format("{} {} callback", base, arg.name);
+                        if ((base == "qsort" || base == "bsearch") &&
+                            arg.name == "compare") {
+                            preset.params = {{Type::PtrConstVoid, "a"},
+                                             {Type::PtrConstVoid, "b"}};
+                            preset.ret = Type::Int;
+                            callbacks[*at] = preset;
+                        } else if (base == "signal" && arg.name == "handler") {
+                            preset.params = {{Type::Int, "sig"}};
+                            preset.ret = Type::Void;
+                            callbacks[*at] = preset;
+                        } else if ((base == "atexit" && arg.name == "func") ||
+                                   ((base == "setvect" || base == "dos_setvect") &&
+                                    arg.name == "handler")) {
+                            preset.ret = Type::Void;
+                            callbacks[*at] = preset;
+                        }
                     }
                 } else if (seg) {
                     labelled = label_typed_data(b, r, *seg, off_push.value, arg.type,
@@ -1534,7 +2775,11 @@ std::vector<Binary::SeedEntry> annotate(const Binary& b, const Disasm::Disassemb
                                               segment_push ? "" : value_text));
             }
         }
+        sites.push_back(CallSite{ci, proto, func_name, target_file, args,
+                                 pushes, cleanup, call_model, true});
     }
+
+    infer_types(b, r, code, model, dgroup, sites, callbacks);
 
     r.data_refs = 0;
     for (const auto& [addr, label] : r.data)

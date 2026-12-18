@@ -35,6 +35,8 @@ struct Address {
     std::string name;     // NE entry point name, if it has one
     std::string library;  // signature database origin, when recognised
     std::vector<std::string> sig_candidates; // ambiguous library matches
+    std::string inferred_proto;              // inferred prototype, when established
+    std::vector<std::string> inferred_evidence; // per-parameter/return evidence
 };
 
 // One instruction reached by the traversal
@@ -78,7 +80,8 @@ struct DataLabel {
     bool assumed = false; // seg:off rests on an assumed segment (see DataXRef)
     bool is_string = false;
     size_t str_len = 0; // including the terminator, when is_string
-    std::string type_note; // C type from a prototype argument, when known
+    std::string type_note; // C type from a prototype argument or inference
+    std::string type_evidence; // where the inferred type came from
     std::vector<DataXRef> xref{};
 };
 
@@ -118,6 +121,10 @@ struct Result {
     size_t proto_args = 0;              // arguments annotated
     size_t proto_strings = 0;           // strings labelled via stack arguments
     size_t proto_unresolved = 0;        // known prototypes, arguments not recovered
+    bool infer_used = false;            // type inference ran
+    size_t infer_vars = 0;              // variables (global/local) typed
+    size_t infer_funcs = 0;             // user functions with an inferred prototype
+    size_t infer_conflicts = 0;         // locations with conflicting type evidence
 };
 
 // `seeds` are extra entry points (function-pointer arguments found by

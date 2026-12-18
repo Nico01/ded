@@ -20,11 +20,14 @@
 // Variadic printf/scanf-family calls have their format string parsed to
 // type the following arguments.
 //
-// This is annotation, not type inference: nothing propagates through
-// variables or user functions, and when the arguments cannot be
-// recovered (computed pushes, register arguments, a cleanup that does
-// not match the pushes found) the call is marked as such instead of
-// guessing.
+// When the arguments cannot be recovered (computed pushes, register
+// arguments, a cleanup that does not match the pushes found) the call
+// is marked as such instead of guessing.
+//
+// On top of the annotation, types propagate (see the inference phase
+// in proto.cpp): through registers, globals and stack slots within a
+// function, and across the call graph to a fixpoint, giving user
+// functions inferred prototypes with the evidence for each type.
 //
 // Prototypes for the common C library are built in. More can be loaded
 // with --proto, one per line, tab-separated:

@@ -106,6 +106,10 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
             "labelled via stack, {} unresolved ({})\n",
             r.proto_calls, r.proto_args, r.proto_strings, r.proto_unresolved,
             r.proto_model);
+    if (r.infer_used)
+        err("; Type inference: {} variables typed, {} user functions with an "
+            "inferred prototype, {} conflicting\n",
+            r.infer_vars, r.infer_funcs, r.infer_conflicts);
     if (bin.ne)
         err("; NE: {} segments, {} entry table entries, {} imports from {} modules\n",
             bin.ne->segments.size(), bin.ne->entries.size(), bin.ne->imports.size(),

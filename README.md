@@ -74,6 +74,28 @@ when the arguments cannot be recovered the call says so instead of
 guessing. Extra prototypes load with `--proto FILE` (repeatable), one
 per line: `proto<TAB>name<TAB>return type<TAB>type name, type name, ...`.
 
+Those types then propagate. A prototyped return value stored to a
+variable types the variable (`FILE *` from `fopen`, `void *` from
+`malloc`, refined to `char *` when passed to `strcpy`), a variable
+passed as a typed argument is typed likewise, and assignments carry
+types between registers, globals and `[bp-N]` stack slots, which are
+annotated where established; a buffer whose size a counted operation
+(`memset`, `strncpy`, `fread`, ...) establishes is `char[N]`. User
+functions get an inferred prototype under their label: parameter types
+from use inside the function (forwarded to a prototyped call,
+dereferenced) and from call sites (a string address or a typed
+variable passed), the return type from the value in AX at `ret`,
+iterated over the call graph to a fixpoint. Every inferred type shows
+its evidence; `?` marks the probable (a dereference, a constant) as
+opposed to the certain (a direct prototyped use), and conflicting
+evidence is reported as a conflict instead of picking a side.
+Callbacks take their parameter types from the function-pointer
+prototype (a `qsort` comparator is `int (const void *a, const void
+*b)`), and `main` from the startup. Aliasing through memory, indirect
+calls, register-parameter and Pascal-convention functions, and struct
+fields beyond a `struct *` note are out of reach. `-v` reports how
+many variables were typed and how many user functions got a prototype.
+
 ```
 Usage: ded <option> -f <file>
 Options:

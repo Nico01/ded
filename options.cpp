@@ -12,6 +12,7 @@ Options::Options(int argc, char *argv[])
     static const option long_options[] = {
         {"no-unpack", no_argument, nullptr, 'U'},
         {"sig", required_argument, nullptr, 'S'},
+        {"proto", required_argument, nullptr, 'P'},
         {nullptr, 0, nullptr, 0},
     };
 
@@ -51,6 +52,10 @@ Options::Options(int argc, char *argv[])
             sig_files.emplace_back(optarg);
             recursive = true; // recognition needs the analysis
             break;
+        case 'P':
+            proto_files.emplace_back(optarg);
+            recursive = true; // annotation needs the analysis
+            break;
         default:
             usage(argv[0]);
         }
@@ -72,7 +77,12 @@ Options::Options(int argc, char *argv[])
         "\t--sig FILE\n"
         "\t      library function signature database (repeatable, implies -r):\n"
         "\t      functions matching a signature are named after it.\n"
-        "\t      Generate one from a .lib/.obj with ded-siggen\n"
+        "\t      Generate one from a .lib/.obj with ded-siggen. Calls to\n"
+        "\t      recognised functions are annotated from built-in C library\n"
+        "\t      prototypes (argument pushes, string arguments labelled)\n"
+        "\t--proto FILE\n"
+        "\t      extra function prototypes (repeatable, implies -r):\n"
+        "\t      proto<TAB>name<TAB>return type<TAB>type name, type name, ...\n"
         "\t-U, --no-unpack\n"
         "\t      do not decompress LZEXE/PKLITE/EXEPACK-packed executables, and\n"
         "\t      analyse the DOS stub of an NE (16-bit Windows/OS/2) file,\n"

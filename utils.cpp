@@ -101,6 +101,11 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
     if (r.sig_used)
         err("; Library signatures: {} recognised, {} ambiguous\n",
             r.sig_recognised, r.sig_ambiguous);
+    if (r.proto_used)
+        err("; Prototypes: {} call sites annotated, {} arguments, {} strings "
+            "labelled via stack, {} unresolved ({})\n",
+            r.proto_calls, r.proto_args, r.proto_strings, r.proto_unresolved,
+            r.proto_model);
     if (bin.ne)
         err("; NE: {} segments, {} entry table entries, {} imports from {} modules\n",
             bin.ne->segments.size(), bin.ne->entries.size(), bin.ne->imports.size(),

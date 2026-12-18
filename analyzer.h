@@ -78,6 +78,7 @@ struct DataLabel {
     bool assumed = false; // seg:off rests on an assumed segment (see DataXRef)
     bool is_string = false;
     size_t str_len = 0; // including the terminator, when is_string
+    std::string type_note; // C type from a prototype argument, when known
     std::vector<DataXRef> xref{};
 };
 
@@ -111,9 +112,18 @@ struct Result {
     bool sig_used = false;              // a signature database was supplied
     size_t sig_recognised = 0;          // labels renamed from signatures
     size_t sig_ambiguous = 0;           // labels with several candidate names
+    bool proto_used = false;            // prototype annotation ran
+    std::string proto_model;            // pointer model it assumed, and why
+    size_t proto_calls = 0;             // call sites annotated
+    size_t proto_args = 0;              // arguments annotated
+    size_t proto_strings = 0;           // strings labelled via stack arguments
+    size_t proto_unresolved = 0;        // known prototypes, arguments not recovered
 };
 
-Result analyze(const Binary& b, const Disasm::Disassembler& d);
+// `seeds` are extra entry points (function-pointer arguments found by
+// prototype annotation) explored like NE entries and OMF publics.
+Result analyze(const Binary& b, const Disasm::Disassembler& d,
+               const std::vector<Binary::SeedEntry>& seeds = {});
 
 // Return true if the instruction terminates the program (ah: 0xff if unknown)
 bool is_exit(const cs_insn& insn, uint8_t ah);

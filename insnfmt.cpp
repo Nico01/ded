@@ -290,6 +290,8 @@ void print_data_xref(const Binary& b, const Analyzer::DataLabel& a)
 void print_data_label(const Binary& b, const Analyzer::DataLabel& a)
 {
     out("\n; {}", data_label_name(b, a));
+    if (!a.type_note.empty())
+        out(" : {}", a.type_note);
     print_data_xref(b, a);
     out("\n");
 }

@@ -57,8 +57,11 @@ void print_string(const Binary& b, const Analyzer::Result& r, uint64_t from,
     }
 
     out("\n; str_{}: \"{}\"", b.addr_str(str.seg, str.off), text);
-    if (const auto label = r.data.find(from); label != r.data.end())
+    if (const auto label = r.data.find(from); label != r.data.end()) {
+        if (!label->second.type_note.empty())
+            out(" : {}", label->second.type_note);
         print_data_xref(b, label->second);
+    }
     out("\n");
 }
 

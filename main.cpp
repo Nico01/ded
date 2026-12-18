@@ -13,6 +13,7 @@
 #include "disassembler.h"
 #include "flirt.h"
 #include "options.h"
+#include "proto.h"
 #include "utils.h"
 
 namespace {
@@ -46,17 +47,52 @@ void disasm(const Options& o, const Binary& b)
     // Analyse in Intel syntax whatever the listing syntax: Capstone's
     // AT&T mode reverses the operands in the detail too, which the
     // analysis does not expect. Syntax is a printing choice.
-    Analyzer::Result r = Analyzer::analyze(b, d);
-
+    Flirt::Database db;
+    for (const std::string& path : o.sig_files)
+        Flirt::load_database(path, db);
     if (!o.sig_files.empty()) {
-        Flirt::Database db;
-        for (const std::string& path : o.sig_files)
-            Flirt::load_database(path, db);
         std::string files;
         for (const std::string& path : db.files)
             files += (files.empty() ? "" : ", ") + path;
         err(";Signatures: {} loaded from {}\n\n", db.signatures.size(), files);
-        Flirt::recognise(b, r, db);
+    }
+
+    Proto::Table prototypes;
+    for (const std::string& path : o.proto_files)
+        Proto::load_prototypes(path, prototypes);
+    if (!o.proto_files.empty()) {
+        std::string files;
+        for (const std::string& path : prototypes.files)
+            files += (files.empty() ? "" : ", ") + path;
+        err(";Prototypes: {} known, extra loaded from {}\n\n",
+            prototypes.known(), files);
+    }
+
+    Analyzer::Result r = Analyzer::analyze(b, d);
+    if (!o.sig_files.empty() || !o.proto_files.empty()) {
+        // Prototype annotation can find function-pointer arguments
+        // (a qsort comparator, a signal handler) pointing at code
+        // nothing else reaches: seed those and analyse once more, so
+        // the callback is disassembled and labelled too
+        std::vector<Binary::SeedEntry> seeds;
+        for (int pass = 0; pass < 2; ++pass) {
+            if (!o.sig_files.empty())
+                Flirt::recognise(b, r, db);
+            std::vector<Binary::SeedEntry> found = Proto::annotate(b, d, r, prototypes);
+            bool fresh = false;
+            for (const Binary::SeedEntry& seed : found) {
+                bool known = false;
+                for (const Binary::SeedEntry& old : seeds)
+                    known = known || (old.seg == seed.seg && old.off == seed.off);
+                if (!known) {
+                    seeds.push_back(seed);
+                    fresh = true;
+                }
+            }
+            if (!fresh || pass == 1)
+                break;
+            r = Analyzer::analyze(b, d, seeds);
+        }
     }
 
     if (o.syntax)

@@ -587,7 +587,7 @@ std::pair<uint64_t, std::string> add_data_ref(Analyzer::Result& r, uint64_t targ
         target, Analyzer::DataLabel{.value = target, .seg = seg, .off = off,
                                     .name = sanitize_name(name),
                                     .assumed = xref.assumed, .is_string = is_string,
-                                    .str_len = str_len, .xref = {}});
+                                    .str_len = str_len, .type_note = {}, .xref = {}});
     Analyzer::DataLabel& label = it->second;
 
     if (!ok) {
@@ -1422,7 +1422,8 @@ bool Analyzer::is_exit(const cs_insn& insn, uint8_t ah)
     }
 }
 
-Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& d)
+Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& d,
+                                   const std::vector<Binary::SeedEntry>& seeds)
 {
     Analyzer::Result r;
 
@@ -1438,7 +1439,9 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
     // NE entry table entries (exported functions, window procedures, ...)
     // and OMF publics in code segments are entry points nothing in the
     // file necessarily calls.
-    for (const Binary::SeedEntry& e : b.seed_entries()) {
+    std::vector<Binary::SeedEntry> all_seeds = b.seed_entries();
+    all_seeds.insert(all_seeds.end(), seeds.begin(), seeds.end());
+    for (const Binary::SeedEntry& e : all_seeds) {
         const auto file = b.to_file(e.seg, e.off);
         if (!file)
             continue;

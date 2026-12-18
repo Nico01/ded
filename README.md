@@ -63,6 +63,17 @@ inspected, diffed and merged by hand; the format is documented in
 library of the compiler that produced the program. Without `--sig`,
 output is unchanged.
 
+Calls to recognised functions are annotated from built-in C library
+prototypes: the argument pushes before the call are named and typed
+(`push str_0833:036a ; name: const char * = "BLASTER"` before
+`call _getenv`), string arguments passed on the stack are labelled as
+strings, `char *` destinations as typed buffers, and printf/scanf
+format strings type the variadic arguments. Pointer size follows the
+memory model from compiler identification or the signature database;
+when the arguments cannot be recovered the call says so instead of
+guessing. Extra prototypes load with `--proto FILE` (repeatable), one
+per line: `proto<TAB>name<TAB>return type<TAB>type name, type name, ...`.
+
 ```
 Usage: ded <option> -f <file>
 Options:
@@ -76,6 +87,8 @@ Options:
     -f    input file
     --sig FILE
           library function signature database (repeatable, implies -r)
+    --proto FILE
+          extra function prototypes (repeatable, implies -r)
     -U, --no-unpack
           do not decompress LZEXE/PKLITE/EXEPACK-packed executables, and
           analyse the DOS stub of an NE (16-bit Windows/OS/2) file,

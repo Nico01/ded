@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct Options {
     std::string filename;
@@ -14,6 +15,7 @@ struct Options {
     bool entry = false;
     bool syntax = false;
     bool no_unpack = false;
+    std::vector<std::string> sig_files; // --sig signature databases
     uint64_t ep = 0;
 
     Options(int argc, char *argv[]);

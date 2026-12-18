@@ -211,22 +211,37 @@ void print_label(const Binary& b, const Analyzer::Address& a)
 
     using enum Analyzer::Address_type;
 
+    auto library = [&] {
+        if (!a.library.empty())
+            out("; library: {}\n", a.library);
+        if (!a.sig_candidates.empty()) {
+            out("; library candidates:");
+            for (const std::string& c : a.sig_candidates)
+                out(" {}", c);
+            out(" (ambiguous, not renamed)\n");
+        }
+    };
+
     switch (a.type) {
     case Start:
         out("; {}:\n", name);
+        library();
         break;
     case Call:
         out("\n\n; {} ~ ", name);
         xref();
+        library();
         break;
     case Handler:
         out("\n\n; {} (int {:#04x}) ~ ", name, a.vector);
         xref();
+        library();
         break;
     case Jump:
     case JmpX:
         out("\n; {} ~ ", name);
         xref();
+        library();
         break;
     default:
         break;

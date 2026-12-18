@@ -2,9 +2,12 @@ CXX = g++
 CXXFLAGS = -Wall -Wextra -ggdb3 -std=c++26 -O3 -MMD -MP
 LDFLAGS = -lcapstone
 
-all: ded
+all: ded ded-siggen
 
-ded: main.o core.o options.o binary.o analyzer.o disassembler.o utils.o insnfmt.o unpack.o ne.o omf.o compiler.o
+ded: main.o core.o options.o binary.o analyzer.o disassembler.o utils.o insnfmt.o unpack.o ne.o omf.o compiler.o flirt.o
+	${CXX} ${CXXFLAGS} $^ -o $@ ${LDFLAGS}
+
+ded-siggen: siggen.o omf.o flirt.o
 	${CXX} ${CXXFLAGS} $^ -o $@ ${LDFLAGS}
 
 %.o: %.cpp
@@ -14,4 +17,4 @@ ded: main.o core.o options.o binary.o analyzer.o disassembler.o utils.o insnfmt.
 
 .PHONY: clean
 clean:
-	rm -f *.o *.d ded
+	rm -f *.o *.d ded ded-siggen

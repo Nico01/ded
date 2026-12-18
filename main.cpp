@@ -11,6 +11,7 @@
 #include "binary.h"
 #include "core.h"
 #include "disassembler.h"
+#include "flirt.h"
 #include "options.h"
 #include "utils.h"
 
@@ -45,7 +46,18 @@ void disasm(const Options& o, const Binary& b)
     // Analyse in Intel syntax whatever the listing syntax: Capstone's
     // AT&T mode reverses the operands in the detail too, which the
     // analysis does not expect. Syntax is a printing choice.
-    const Analyzer::Result r = Analyzer::analyze(b, d);
+    Analyzer::Result r = Analyzer::analyze(b, d);
+
+    if (!o.sig_files.empty()) {
+        Flirt::Database db;
+        for (const std::string& path : o.sig_files)
+            Flirt::load_database(path, db);
+        std::string files;
+        for (const std::string& path : db.files)
+            files += (files.empty() ? "" : ", ") + path;
+        err(";Signatures: {} loaded from {}\n\n", db.signatures.size(), files);
+        Flirt::recognise(b, r, db);
+    }
 
     if (o.syntax)
         d.set_syntax(str_to_opt(o.syntax_name));

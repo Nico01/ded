@@ -85,6 +85,30 @@ struct OmfPublic {
     uint32_t off = 0;
     bool local = false;
     bool code = false; // in a code segment: seeded as an entry point
+    int seg_number = 0; // global segment number, 0 for an absolute public
+    uint64_t image_off = 0; // offset in the load image, when seg_number != 0
+    std::string module;
+};
+
+// A linker-patched location, exposed for ded-siggen: the bytes a fixup
+// covers are exactly the bytes that may differ once a library function
+// is linked into a program, so they become wildcards in its signature.
+struct OmfFixup {
+    uint64_t image_off = 0;
+    int seg_number = 0;        // segment holding the location
+    uint32_t off = 0;          // offset of the location in that segment
+    int size = 0;              // bytes the fixup patches
+    int location = 0;          // OMF location type
+    bool self_rel = false;
+    int target_seg_number = 0; // segment of the target, 0 if external/none
+    bool external = false;
+};
+
+struct OmfBakpat {
+    uint64_t image_off = 0;
+    int seg_number = 0;
+    uint32_t off = 0;
+    int size = 0;
 };
 
 struct OmfGroup {
@@ -104,6 +128,10 @@ struct OmfInfo {
     std::map<uint64_t, std::string> import_at;
     std::vector<std::string> warnings;
     std::vector<std::string> comments; // COMENT translator/model records
+    std::vector<OmfFixup> fixups;      // every applied fixup location
+    std::vector<OmfBakpat> bakpats;     // every applied backpatch location
+    // ALIAS records: (alias name, substitute name)
+    std::vector<std::pair<std::string, std::string>> aliases;
     int dgroup_seg = 0; // segment value of DGROUP's first segment, 0 if none
     size_t fixup_count = 0;
     size_t bakpat_count = 0;

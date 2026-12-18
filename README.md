@@ -42,6 +42,27 @@ DGROUP) and marked `DS assumed` in its cross-reference; references
 that cannot be placed at all (unknown ES, stack) are skipped. `-v`
 reports how many data labels and references were found.
 
+Library functions are recognised FLIRT-style when a signature database
+is supplied with `--sig FILE` (repeatable, implies `-r`): a function
+whose first bytes and CRC match a signature is named after it
+(`call _printf`), with its library of origin under the label; several
+different names matching is reported as ambiguous and nothing is
+renamed. `ded-siggen` generates a database from OMF `.lib`/`.obj`
+files, wildcarding exactly the bytes the linker patches:
+
+```
+ded-siggen --compiler "Borland C++ 3.1" --model small -o bc31.sig CS.LIB MATHS.LIB
+ded -m --sig bc31.sig -f INSTALL.EXE
+```
+
+The database is a text file, one signature per line (pattern of the
+first 32 bytes with `??` wildcards, total length, CRC-32 of the
+invariant remainder, linker-patched ranges, provenance), so it can be
+inspected, diffed and merged by hand; the format is documented in
+`flirt.h`. No database is shipped: generate one from the runtime
+library of the compiler that produced the program. Without `--sig`,
+output is unchanged.
+
 ```
 Usage: ded <option> -f <file>
 Options:
@@ -53,6 +74,8 @@ Options:
     -e    specifies an entry point
     -s    specifies instructions syntax (att, intel, masm) - default is 'intel'
     -f    input file
+    --sig FILE
+          library function signature database (repeatable, implies -r)
     -U, --no-unpack
           do not decompress LZEXE/PKLITE/EXEPACK-packed executables, and
           analyse the DOS stub of an NE (16-bit Windows/OS/2) file,

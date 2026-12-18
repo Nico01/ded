@@ -11,6 +11,7 @@ Options::Options(int argc, char *argv[])
 
     static const option long_options[] = {
         {"no-unpack", no_argument, nullptr, 'U'},
+        {"sig", required_argument, nullptr, 'S'},
         {nullptr, 0, nullptr, 0},
     };
 
@@ -46,6 +47,10 @@ Options::Options(int argc, char *argv[])
         case 'U':
             no_unpack = true;
             break;
+        case 'S':
+            sig_files.emplace_back(optarg);
+            recursive = true; // recognition needs the analysis
+            break;
         default:
             usage(argv[0]);
         }
@@ -64,6 +69,10 @@ Options::Options(int argc, char *argv[])
         "\n\t-e    specifies an entry point (offset in the file, hex)\n\n"
         "\n\t-s    specifies instructions syntax (att, intel, masm) - default is 'intel'\n\n"
         "\n\t-f    input file\n"
+        "\t--sig FILE\n"
+        "\t      library function signature database (repeatable, implies -r):\n"
+        "\t      functions matching a signature are named after it.\n"
+        "\t      Generate one from a .lib/.obj with ded-siggen\n"
         "\t-U, --no-unpack\n"
         "\t      do not decompress LZEXE/PKLITE/EXEPACK-packed executables, and\n"
         "\t      analyse the DOS stub of an NE (16-bit Windows/OS/2) file,\n"

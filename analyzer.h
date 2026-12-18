@@ -33,6 +33,8 @@ struct Address {
     int vector = -1;      // interrupt vector, for a handler installed with AH=25h
     std::vector<XRef> xref{};
     std::string name;     // NE entry point name, if it has one
+    std::string library;  // signature database origin, when recognised
+    std::vector<std::string> sig_candidates; // ambiguous library matches
 };
 
 // One instruction reached by the traversal
@@ -106,6 +108,9 @@ struct Result {
     size_t handlers = 0;                // interrupt handlers installed with AH=25h
     size_t overlaps = 0;                // paths running into the middle of a decoded instruction
     size_t invalid = 0;                 // paths running into bytes that are not a valid instruction
+    bool sig_used = false;              // a signature database was supplied
+    size_t sig_recognised = 0;          // labels renamed from signatures
+    size_t sig_ambiguous = 0;           // labels with several candidate names
 };
 
 Result analyze(const Binary& b, const Disasm::Disassembler& d);

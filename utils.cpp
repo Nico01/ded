@@ -98,6 +98,9 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
         r.tables, r.table_entries, r.far_ptrs);
     err("; Strings: {} - interrupt handlers installed: {}\n", r.strings.size(), r.handlers);
     err("; Data labels: {} - data references: {}\n", r.data.size(), r.data_refs);
+    if (r.sig_used)
+        err("; Library signatures: {} recognised, {} ambiguous\n",
+            r.sig_recognised, r.sig_ambiguous);
     if (bin.ne)
         err("; NE: {} segments, {} entry table entries, {} imports from {} modules\n",
             bin.ne->segments.size(), bin.ne->entries.size(), bin.ne->imports.size(),

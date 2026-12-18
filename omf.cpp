@@ -708,7 +708,9 @@ struct Loader {
                 break;
         }
         if (m.segs.empty() && m.extra_segs.empty())
-            corrupt(std::format("module {} defines no segments", m.name));
+            // A library member can carry only publics/externs (Microsoft's
+            // SLIBCE has one): nothing to lay out, not a corrupt file
+            warn(std::format("module {} defines no segments", m.name));
         modules.push_back(std::move(m));
         return pos;
     }
@@ -981,16 +983,21 @@ struct Loader {
                 OmfPublic op;
                 op.name = p.name;
                 op.local = p.local;
+                op.module = m.name;
                 if (p.seg > 0) {
                     const Seg& s = seg_at(m, p.seg);
                     op.seg = info.segments[s.number - 1].seg_value;
                     op.off = p.off;
                     op.code = info.segments[s.number - 1].code;
+                    op.seg_number = s.number;
+                    op.image_off = s.image_off + p.off;
                 } else if (p.group > 0) {
                     const Place place = group_place(m, p.group, static_cast<int32_t>(p.off));
                     op.seg = place.seg_value;
                     op.off = p.off;
                     op.code = info.segments[place.seg_number - 1].code;
+                    op.seg_number = place.seg_number;
+                    op.image_off = static_cast<uint64_t>(place.image);
                 } else {
                     op.seg = p.frame;
                     op.off = p.off;
@@ -1009,6 +1016,9 @@ struct Loader {
                 op.seg = info.segments[s.number - 1].seg_value;
                 op.off = where.second;
                 op.code = info.segments[s.number - 1].code;
+                op.seg_number = s.number;
+                op.image_off = s.image_off + where.second;
+                op.module = m.name;
                 if (std::ranges::none_of(info.publics, [&](const OmfPublic& q) {
                         return q.name == sym && q.seg == op.seg && q.off == op.off;
                     }))
@@ -1016,6 +1026,7 @@ struct Loader {
                 symbols.emplace(sym, std::pair{s.number, where.second});
             }
             for (const auto& [alias, substitute] : m.aliases) {
+                info.aliases.emplace_back(alias, substitute);
                 const auto it = symbols.find(substitute);
                 if (it != symbols.end())
                     symbols.emplace(alias, it->second);
@@ -1125,6 +1136,8 @@ struct Loader {
         const Place frame = resolve_frame(m, f, target);
         const bool external = target.external || frame.external;
         const std::string& ext_name = target.external ? target.ext_name : frame.ext_name;
+        info.fixups.push_back(OmfFixup{at, loc_seg.number, f.loc, size, f.location,
+                                       f.self_rel, target.seg_number, external});
         if (external) {
             unresolved.insert(ext_name);
             info.import_at[at] = ext_name;
@@ -1223,6 +1236,7 @@ struct Loader {
             return;
         }
         const uint64_t at = s.image_off + bp.off;
+        info.bakpats.push_back(OmfBakpat{at, s.number, bp.off, size});
         uint32_t v = 0;
         for (int i = 0; i < size; ++i)
             v |= static_cast<uint32_t>(loaded.image[at + i]) << (8 * i);

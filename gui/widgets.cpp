@@ -30,21 +30,25 @@ void ListingHighlighter::highlightBlock(const QString& text)
         QColor color;
         bool bold = false;
     };
+    // Later rules paint over earlier ones, so comments go first:
+    // a label definition or a data address inside a comment line
+    // keeps its own colour instead of being greyed out whole.
     static const std::vector<Rule> rules = {
+        // comments
+        {QRegularExpression(R"(;.*$)"), QColor(0x89, 0x9a, 0xa8)},
         // segment:offset and COM addresses at the start of a line
-        {QRegularExpression(R"(^;?[0-9a-f]{4}:[0-9a-f]{4}:|^0x[0-9a-f]+:)"),
+        {QRegularExpression(R"(^;?[0-9a-f]{4}:[0-9a-f]{4}:|^;?0x[0-9a-f]+:)"),
          QColor(0x7f, 0xdb, 0xca)},
         // mnemonic, after the opcode bytes column
         {QRegularExpression(R"(\t([a-z][a-z0-9.]*)\s)"), QColor(0x82, 0xaa, 0xff), true},
         // numbers
         {QRegularExpression(R"(\b0x[0-9a-f]+\b|\b[0-9][0-9a-f]*h\b)"),
          QColor(0xf7, 0x8c, 0x6c)},
-        // label operands and definitions
+        // label operands and definitions, .COM 0x forms and the
+        // underscore names library/public recognition produces
         {QRegularExpression(
-             R"(\b(?:sub|loc|handler|data|str)_[0-9a-f]+(?::[0-9a-f]+)?\b|\bmain\b)"),
+             R"(\b(?:sub|loc|handler|data|str)_(?:0x[0-9a-f]+|[0-9a-f]+(?::[0-9a-f]+)?)\b|\bmain\b|\b_[A-Za-z][\w@$]*\b)"),
          QColor(0xff, 0xcb, 0x6b), true},
-        // comments
-        {QRegularExpression(R"(;.*$)"), QColor(0x89, 0x9a, 0xa8)},
         // strings, also inside comments
         {QRegularExpression(R"("[^"]*")"), QColor(0xc3, 0xe8, 0x8d)},
     };
@@ -83,7 +87,9 @@ QString ListingEdit::word_at(const QPoint& pos) const
     if (at < 0)
         return {};
     const auto word_char = [](QChar c) {
-        return c.isLetterOrNumber() || c == '_' || c == ':' || c == '.';
+        // '@' and '$' occur in public names (_foo@4, _bar$baz)
+        return c.isLetterOrNumber() || c == '_' || c == ':' || c == '.' ||
+               c == '@' || c == '$';
     };
     if (!word_char(line[at]))
         return {};
@@ -101,8 +107,11 @@ QString ListingEdit::word_at(const QPoint& pos) const
 void ListingEdit::mouseDoubleClickEvent(QMouseEvent *event)
 {
     const QString word = word_at(event->pos());
-    if (!word.isEmpty())
-        emit labelActivated(word);
+    const int line = cursorForPosition(event->pos()).blockNumber();
+    if (!word.isEmpty() && resolver_ && resolver_(word, line)) {
+        emit labelActivated(word, line);
+        return; // consumed: see the class comment
+    }
     QPlainTextEdit::mouseDoubleClickEvent(event);
 }
 
@@ -110,8 +119,11 @@ void ListingEdit::mousePressEvent(QMouseEvent *event)
 {
     if (event->modifiers() & Qt::ControlModifier) {
         const QString word = word_at(event->pos());
-        if (!word.isEmpty())
-            emit labelActivated(word);
+        const int line = cursorForPosition(event->pos()).blockNumber();
+        if (!word.isEmpty() && resolver_ && resolver_(word, line)) {
+            emit labelActivated(word, line);
+            return;
+        }
     }
     QPlainTextEdit::mousePressEvent(event);
 }
@@ -140,8 +152,14 @@ void HexView::set_image(const std::vector<uint8_t>& data,
 
 void HexView::show_offset(uint64_t file_off, uint64_t size)
 {
+    if (file_off >= data_.size()) {
+        highlight_off_ = UINT64_MAX;
+        highlight_size_ = 0;
+        update();
+        return;
+    }
     highlight_off_ = file_off;
-    highlight_size_ = size;
+    highlight_size_ = std::min(size, data_.size() - file_off);
     const uint64_t row = file_off / 16;
     const int visible = std::max(1, height() / std::max(1, fontMetrics().height()));
     if (row < first_row_ || row >= first_row_ + static_cast<uint64_t>(visible))
@@ -236,6 +254,10 @@ CfgView::CfgView(QWidget *parent)
 void CfgView::clear_graph()
 {
     scene()->clear();
+    block_count_ = 0;
+    resetTransform(); // a zoom must not leak into the next graph
+    horizontalScrollBar()->setValue(0);
+    verticalScrollBar()->setValue(0);
 }
 
 int CfgView::build(const Session& session, uint64_t function_off, uint64_t function_end)
@@ -259,6 +281,7 @@ int CfgView::build(const Session& session, uint64_t function_off, uint64_t funct
     struct Decoded {
         QString text;
         std::optional<uint64_t> target;
+        uint64_t size = 0;
         bool conditional = false;
         bool unconditional = false;
         bool returns = false;
@@ -271,11 +294,19 @@ int CfgView::build(const Session& session, uint64_t function_off, uint64_t funct
         const uint8_t *code = &bin.data[off];
         size_t size = bin.fsize() - off;
         Decoded d;
+        d.size = in.size;
         if (cs_disasm_iter(session.disassembler().handle, &code, &size, &addr,
                            insn.get())) {
             d.text = QString("%1 %2").arg(insn->mnemonic, insn->op_str).trimmed();
             d.target = Analyzer::direct_target(session.disassembler().handle, bin,
                                                *insn, in.seg);
+            // A call to an unresolved external holds only the addend
+            for (uint64_t i = off + 1; i < off + in.size; ++i)
+                if (bin.import_name(i))
+                    d.target = std::nullopt;
+            if (d.target && !session.name_at(*d.target).isEmpty())
+                d.text = QString("%1 %2").arg(insn->mnemonic,
+                                              session.name_at(*d.target));
             d.conditional = cs_insn_group(session.disassembler().handle, insn.get(),
                                           CS_GRP_JUMP) &&
                             insn->id != X86_INS_JMP;
@@ -295,6 +326,10 @@ int CfgView::build(const Session& session, uint64_t function_off, uint64_t funct
         if (d.target && in_function.count(*d.target))
             leaders.insert(*d.target);
         if ((d.conditional || d.unconditional || d.returns) && i + 1 < insns.size())
+            leaders.insert(insns[i + 1]);
+        // A gap (data between instructions) also starts a block: a
+        // block must not span bytes that are not part of it.
+        if (i + 1 < insns.size() && insns[i] + d.size != insns[i + 1])
             leaders.insert(insns[i + 1]);
     }
 
@@ -321,8 +356,12 @@ int CfgView::build(const Session& session, uint64_t function_off, uint64_t funct
         const uint64_t last = block.insns.back();
         const Decoded& d = decoded[last];
         const auto next = std::next(result->code.find(last));
+        // Fallthrough only to the instruction that actually follows:
+        // after a gap the next decoded instruction is not reached by
+        // falling through the data in between.
         const std::optional<uint64_t> fall =
-            next != result->code.end() && blocks.count(next->first)
+            next != result->code.end() && blocks.count(next->first) &&
+                    next->first == last + d.size
                 ? std::optional<uint64_t>(next->first)
                 : std::nullopt;
         if (d.returns) {
@@ -444,7 +483,9 @@ void CfgView::wheelEvent(QWheelEvent *event)
 {
     if (event->modifiers() & Qt::ControlModifier) {
         const double factor = event->angleDelta().y() > 0 ? 1.15 : 1 / 1.15;
-        scale(factor, factor);
+        const double zoom = transform().m11() * factor;
+        if (zoom >= 0.1 && zoom <= 5.0)
+            scale(factor, factor);
         return;
     }
     QGraphicsView::wheelEvent(event);

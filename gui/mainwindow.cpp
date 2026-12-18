@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 
 #include <algorithm>
+#include <deque>
 
 #include <QAction>
 #include <QCheckBox>
@@ -17,6 +18,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QRegularExpression>
+#include <QShortcut>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTextBlock>
@@ -26,9 +28,20 @@
 
 #include "widgets.h"
 
+#include "../flirt.h"
+#include "../proto.h"
+
 namespace {
 constexpr uint64_t no_offset = UINT64_MAX;
+
+// segment:offset, each part hex with an optional 0x
+const QRegularExpression& seg_off_pattern()
+{
+    static const QRegularExpression pattern(
+        R"(^(?:0x)?([0-9a-fA-F]{1,4}):(?:0x)?([0-9a-fA-F]{1,4})$)");
+    return pattern;
 }
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -115,8 +128,13 @@ void MainWindow::build_ui()
     QAction *open = toolbar->addAction("Open…");
     open->setShortcut(QKeySequence::Open);
     back_action_ = toolbar->addAction("← Back");
-    back_action_->setShortcuts({QKeySequence(Qt::ALT | Qt::Key_Left),
-                                QKeySequence(Qt::Key_Escape)});
+    back_action_->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Left));
+    // Esc also goes back, but only while the listing has focus: in
+    // the find bar and the function filter it closes/clears those
+    // instead (their own widget shortcuts below).
+    auto *listing_escape = new QShortcut(QKeySequence(Qt::Key_Escape), listing_);
+    listing_escape->setContext(Qt::WidgetShortcut);
+    connect(listing_escape, &QShortcut::activated, this, &MainWindow::go_back);
     forward_action_ = toolbar->addAction("Forward →");
     forward_action_->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Right));
     QAction *go_to = toolbar->addAction("Go to…");
@@ -162,29 +180,54 @@ void MainWindow::build_ui()
     connect(go_to, &QAction::triggered, this, [this] {
         bool ok = false;
         const QString text = QInputDialog::getText(
-            this, "Go to", "Label name, segment:offset, or 0x file offset:",
+            this, "Go to", "Label name, segment:offset, or 0x file offset (1234h works too):",
             QLineEdit::Normal, QString(), &ok);
         if (!ok || text.trimmed().isEmpty() || !session_.loaded())
             return;
         const QString wanted = text.trimmed();
         if (const auto off = session_.offset_of_name(wanted)) {
-            navigate_to_offset(*off);
+            if (navigate_to_offset(*off) && session_.count_name(wanted) > 1)
+                statusBar()->showMessage(
+                    QString("%1 labels are named %2; showing the first")
+                        .arg(session_.count_name(wanted))
+                        .arg(wanted),
+                    4000);
             return;
         }
-        static const QRegularExpression seg_off(R"(^([0-9a-fA-F]{1,4}):([0-9a-fA-F]{1,4})$)");
-        if (const auto match = seg_off.match(wanted); match.hasMatch()) {
+        if (wanted == ".start") {
+            navigate_to_offset(session_.binary().entry);
+            return;
+        }
+        if (wanted == "main" && !session_.main_address.isEmpty()) {
+            if (const auto match = seg_off_pattern().match(session_.main_address);
+                match.hasMatch())
+                if (const auto off = session_.binary().to_file(
+                        match.captured(1).toUShort(nullptr, 16),
+                        match.captured(2).toUShort(nullptr, 16))) {
+                    navigate_to_offset(*off);
+                    return;
+                }
+        }
+        if (const auto match = seg_off_pattern().match(wanted); match.hasMatch()) {
             const auto off = session_.binary().to_file(
                 match.captured(1).toUShort(nullptr, 16),
                 match.captured(2).toUShort(nullptr, 16));
-            if (off) {
-                navigate_to_offset(*off);
+            if (off && navigate_to_offset(*off))
                 return;
-            }
         }
         bool number_ok = false;
-        const qulonglong off = wanted.toULongLong(&number_ok, 0);
+        QString number = wanted;
+        int base = 0;
+        if (number.endsWith('h') || number.endsWith('H')) {
+            number.chop(1);
+            base = 16;
+        }
+        const qulonglong off = number.toULongLong(&number_ok, base);
         if (number_ok && off < session_.binary().fsize()) {
-            navigate_to_offset(off);
+            if (navigate_to_offset(off) && off < session_.binary().image)
+                statusBar()->showMessage(
+                    "That offset is in the file header; showing the entry point",
+                    4000);
             return;
         }
         statusBar()->showMessage(QString("Not found: %1").arg(wanted), 4000);
@@ -195,19 +238,37 @@ void MainWindow::build_ui()
         find_edit_->selectAll();
     });
     connect(find_edit_, &QLineEdit::returnPressed, this, [this] {
+        if (find_edit_->text().isEmpty())
+            return;
+        const QTextCursor saved = listing_->textCursor();
         if (!listing_->find(find_edit_->text())) {
             QTextCursor cursor = listing_->textCursor();
             cursor.movePosition(QTextCursor::Start);
             listing_->setTextCursor(cursor);
-            if (!listing_->find(find_edit_->text()))
+            if (!listing_->find(find_edit_->text())) {
+                listing_->setTextCursor(saved); // keep the reader's place
                 statusBar()->showMessage("Not found", 3000);
+            }
         }
+    });
+    auto *find_escape = new QShortcut(QKeySequence(Qt::Key_Escape), find_edit_);
+    find_escape->setContext(Qt::WidgetShortcut);
+    connect(find_escape, &QShortcut::activated, this, [this] {
+        find_bar_->hide();
+        listing_->setFocus();
     });
     connect(syntax_, &QComboBox::currentTextChanged, this, [this](const QString& syntax) {
         if (!session_.loaded())
             return;
-        const uint64_t at = history_.empty() ? no_offset : history_[history_at_];
+        // Keep the reader's place: the cursor line's offset when it
+        // has one, else the current history point.
+        uint64_t at = history_.empty() ? no_offset : history_[history_at_];
+        const int line = listing_->textCursor().blockNumber();
+        if (line >= 0 && line < static_cast<int>(line_offset_.size()) &&
+            line_offset_[line] != no_offset)
+            at = line_offset_[line];
         session_.set_syntax(syntax);
+        options_.syntax = syntax;
         listing_->setPlainText(session_.listing());
         build_line_map();
         if (at != no_offset)
@@ -225,8 +286,21 @@ void MainWindow::build_ui()
         const QStringList files = QFileDialog::getOpenFileNames(
             this, "Signature databases (ded-siggen output)", QString(),
             "Signature databases (*.sig);;All files (*)");
+        // Validate before remembering the files: a malformed database
+        // must be reported now, not poison every later open.
+        for (const QString& file : files) {
+            try {
+                Flirt::Database db;
+                Flirt::load_database(file.toStdString(), db);
+            } catch (const std::exception& e) {
+                QMessageBox::critical(this, "Signature database", e.what());
+                return;
+            }
+        }
         if (!files.isEmpty()) {
             options_.sig_files += files;
+            options_.recursive = true; // recognition needs the analysis
+            sync_controls();
             reload();
         }
     });
@@ -234,8 +308,19 @@ void MainWindow::build_ui()
         const QStringList files = QFileDialog::getOpenFileNames(
             this, "Prototype files", QString(), "Prototype files (*.proto *.txt);;"
                                                  "All files (*)");
+        for (const QString& file : files) {
+            try {
+                Proto::Table table;
+                Proto::load_prototypes(file.toStdString(), table);
+            } catch (const std::exception& e) {
+                QMessageBox::critical(this, "Prototype file", e.what());
+                return;
+            }
+        }
         if (!files.isEmpty()) {
             options_.proto_files += files;
+            options_.recursive = true; // annotation needs the analysis
+            sync_controls();
             reload();
         }
     });
@@ -252,8 +337,11 @@ void MainWindow::build_ui()
         if (path.isEmpty())
             return;
         QFile file(path);
-        if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            file.write(session_.listing().toUtf8());
+        const std::string& bytes = session_.listing_bytes();
+        if (file.open(QIODevice::WriteOnly) &&
+            file.write(bytes.data(), static_cast<qint64>(bytes.size())) ==
+                static_cast<qint64>(bytes.size()) &&
+            file.flush()) {
             statusBar()->showMessage(QString("Listing written to %1").arg(path), 4000);
         } else {
             QMessageBox::warning(this, "Export listing",
@@ -261,6 +349,12 @@ void MainWindow::build_ui()
         }
     });
 
+    auto *search_escape = new QShortcut(QKeySequence(Qt::Key_Escape), function_search_);
+    search_escape->setContext(Qt::WidgetShortcut);
+    connect(search_escape, &QShortcut::activated, this, [this] {
+        function_search_->clear();
+        listing_->setFocus();
+    });
     connect(function_search_, &QLineEdit::textChanged, this,
             [this](const QString& filter) {
                 for (int i = 0; i < functions_->count(); ++i) {
@@ -268,22 +362,23 @@ void MainWindow::build_ui()
                     item->setHidden(!item->text().contains(filter, Qt::CaseInsensitive));
                 }
             });
-    connect(functions_, &QListWidget::itemClicked, this,
-            [this](QListWidgetItem *item) {
-                navigate_to_offset(item->data(Qt::UserRole).toULongLong());
+    const auto item_clicked = [this](QListWidgetItem *item) {
+        // Placeholder items ("(no references)") carry no offset:
+        // clicking one must not navigate to offset 0.
+        if (item->data(Qt::UserRole).isValid())
+            navigate_to_offset(item->data(Qt::UserRole).toULongLong());
+    };
+    connect(functions_, &QListWidget::itemClicked, this, item_clicked);
+    connect(xrefs_, &QListWidget::itemClicked, this, item_clicked);
+    connect(strings_, &QListWidget::itemClicked, this, item_clicked);
+    listing_->set_label_resolver([this](const QString& name, int line) {
+        return resolve_label(name, line).has_value();
+    });
+    connect(listing_, &ListingEdit::labelActivated, this,
+            [this](const QString& name, int line) {
+                if (const auto off = resolve_label(name, line))
+                    navigate_to_offset(*off);
             });
-    connect(xrefs_, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
-        navigate_to_offset(item->data(Qt::UserRole).toULongLong());
-    });
-    connect(strings_, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
-        navigate_to_offset(item->data(Qt::UserRole).toULongLong());
-    });
-    connect(listing_, &ListingEdit::labelActivated, this, [this](const QString& name) {
-        if (const auto off = session_.offset_of_name(name))
-            navigate_to_offset(*off);
-        else
-            statusBar()->showMessage(QString("No label named %1").arg(name), 3000);
-    });
     connect(listing_, &QPlainTextEdit::cursorPositionChanged, this,
             &MainWindow::on_cursor_moved);
     connect(graph_, &CfgView::blockActivated, this, [this](uint64_t off) {
@@ -301,8 +396,18 @@ void MainWindow::build_ui()
 bool MainWindow::open_file(const QString& path, bool quiet)
 {
     QString error;
+    const GuiOptions before = options_;
     options_.syntax = syntax_->currentText();
     if (!session_.load(path, options_, error)) {
+        // The previous session is still on screen, so the controls
+        // must go back to describing it: a failed reload (a toggled
+        // box, a malformed database) must not leave the options
+        // pointing at a state nothing is showing, or every later
+        // open would fail the same way.
+        options_ = session_.loaded() ? session_.options() : before;
+        if (!session_.loaded())
+            drop_invalid_databases();
+        sync_controls();
         if (!quiet)
             QMessageBox::critical(this, "Cannot open file",
                                   QString("%1\n\n%2").arg(path, error));
@@ -310,6 +415,8 @@ bool MainWindow::open_file(const QString& path, bool quiet)
             statusBar()->showMessage(error, 6000);
         return false;
     }
+    options_ = session_.options(); // sig/proto may have forced recursive
+    sync_controls();
     current_path_ = path;
     setWindowTitle(QString("ded — %1").arg(path));
     refresh_panels();
@@ -317,13 +424,94 @@ bool MainWindow::open_file(const QString& path, bool quiet)
     return true;
 }
 
+void MainWindow::sync_controls()
+{
+    const QSignalBlocker block_recursive(recursive_);
+    const QSignalBlocker block_unpack(no_unpack_);
+    const QSignalBlocker block_syntax(syntax_);
+    recursive_->setChecked(options_.recursive);
+    no_unpack_->setChecked(options_.no_unpack);
+    syntax_->setCurrentText(options_.syntax);
+}
+
+void MainWindow::drop_invalid_databases()
+{
+    QStringList sig_files;
+    for (const QString& file : options_.sig_files) {
+        try {
+            Flirt::Database db;
+            Flirt::load_database(file.toStdString(), db);
+            sig_files << file;
+        } catch (const std::exception&) {
+        }
+    }
+    options_.sig_files = sig_files;
+    QStringList proto_files;
+    for (const QString& file : options_.proto_files) {
+        try {
+            Proto::Table table;
+            Proto::load_prototypes(file.toStdString(), table);
+            proto_files << file;
+        } catch (const std::exception&) {
+        }
+    }
+    options_.proto_files = proto_files;
+}
+
+std::optional<uint64_t> MainWindow::resolve_label(const QString& name, int line) const
+{
+    if (!session_.loaded() || name.isEmpty())
+        return std::nullopt;
+    if (line >= 0 && line < static_cast<int>(line_offset_.size()) &&
+        line_offset_[line] != no_offset) {
+        const uint64_t at = line_offset_[line];
+        if (session_.name_at(at) == name)
+            return at; // the definition itself
+        if (const auto target = session_.target_at_insn(at, name))
+            return target; // duplicate names, told apart in context
+    }
+    if (const auto off = session_.offset_of_name(name))
+        return off;
+    if (name == ".start")
+        return session_.binary().entry;
+    if (name == "main" && !session_.main_address.isEmpty())
+        if (const auto match = seg_off_pattern().match(session_.main_address);
+            match.hasMatch())
+            return session_.binary().to_file(
+                match.captured(1).toUShort(nullptr, 16),
+                match.captured(2).toUShort(nullptr, 16));
+    if (const auto match = seg_off_pattern().match(name); match.hasMatch())
+        return session_.binary().to_file(
+            match.captured(1).toUShort(nullptr, 16),
+            match.captured(2).toUShort(nullptr, 16));
+    return std::nullopt;
+}
+
 void MainWindow::set_sig_files(const QStringList& files) { options_.sig_files = files; }
 void MainWindow::set_proto_files(const QStringList& files) { options_.proto_files = files; }
 
 void MainWindow::reload()
 {
-    if (!current_path_.isEmpty())
-        open_file(current_path_);
+    if (current_path_.isEmpty())
+        return;
+    // Re-analysis (a toggle, a database) keeps the reader's place
+    // when the image is the same one; unpacking changes what an
+    // offset means, so then it does not.
+    uint64_t at = history_.empty() ? no_offset : history_[history_at_];
+    const int line = listing_->textCursor().blockNumber();
+    if (line >= 0 && line < static_cast<int>(line_offset_.size()) &&
+        line_offset_[line] != no_offset)
+        at = line_offset_[line];
+    const QString packed = session_.loaded()
+                               ? QString::fromStdString(session_.binary().packed)
+                               : QString();
+    const size_t image_size = session_.loaded() ? session_.binary().fsize() : 0;
+    if (!open_file(current_path_))
+        return;
+    if (at != no_offset && at < session_.binary().fsize() &&
+        session_.binary().fsize() == image_size &&
+        QString::fromStdString(session_.binary().packed) == packed)
+        navigate_to_offset(at);
 }
 
 void MainWindow::go_to_main()
@@ -408,8 +596,18 @@ void MainWindow::build_line_map()
     static const QRegularExpression insn_line(
         R"(^;?([0-9a-f]{4}):([0-9a-f]{4}):)");
     static const QRegularExpression com_line(R"(^;?(0x[0-9a-f]+):)");
-    static const QRegularExpression label_line(
-        R"(^; ((?:sub|loc|handler|data|str)_[0-9a-f]+(?::[0-9a-f]+)?|\.start|main)\b)");
+    // A definition line: "; name ~ xref", "; name:", "; name (int
+    // 0x..) ~", "; name : type ~", "; str_addr: \"...\"", and the
+    // linear sweep's bare ".start:". The name is matched against the
+    // definitions the analysis knows, in file order, so library,
+    // export and public names, .COM str_0x... names and duplicate
+    // names each land on their own line instead of the first line
+    // that merely carries the same name.
+    static const QRegularExpression definition_line(
+        R"(^; ([A-Za-z_.$][\w@$.:-]*?)(?:: (?=")| ~| \(int | : |$))");
+    std::map<QString, std::deque<uint64_t>> definitions;
+    for (const auto& [name, off] : session_.label_definitions())
+        definitions[name].push_back(off);
 
     const QStringList lines = session_.listing().split('\n');
     line_offset_.assign(lines.size(), no_offset);
@@ -429,35 +627,47 @@ void MainWindow::build_line_map()
             line_offset_[i] = *off;
             offset_line_.emplace(*off, i);
         }
-        if (const auto match = label_line.match(line); match.hasMatch()) {
-            if (const auto target = session_.offset_of_name(match.captured(1))) {
-                label_line_.emplace(*target, i);
+        QString name;
+        if (line == ".start:")
+            name = ".start";
+        else if (const auto match = definition_line.match(line); match.hasMatch()) {
+            name = match.captured(1);
+            if (name.endsWith(':'))
+                name.chop(1); // "; _foo@4:", "; str_0000:1234: \"...\""
+        }
+        if (!name.isEmpty()) {
+            const auto queue = definitions.find(name);
+            if (queue != definitions.end() && !queue->second.empty()) {
+                const uint64_t target = queue->second.front();
+                queue->second.pop_front();
+                label_line_.emplace(target, i);
                 if (line_offset_[i] == no_offset)
-                    line_offset_[i] = *target;
+                    line_offset_[i] = target;
             }
         }
     }
 }
 
-void MainWindow::navigate_to_offset(uint64_t file_off, bool record)
+bool MainWindow::navigate_to_offset(uint64_t file_off, bool record)
 {
-    if (!session_.loaded())
-        return;
+    if (!session_.loaded() || offset_line_.empty())
+        return false;
     int line = -1;
     if (const auto it = label_line_.find(file_off); it != label_line_.end())
         line = it->second;
     else if (const auto it = offset_line_.find(file_off); it != offset_line_.end())
         line = it->second;
     else {
-        // Nearest line at or after the offset (data between instructions)
-        for (const auto& [off, at] : offset_line_)
-            if (off >= file_off) {
-                line = at;
-                break;
-            }
+        // Nearest line at or after the offset (data between
+        // instructions), else the last line before it: an offset in
+        // the trailing data, past the last line's start, still has
+        // somewhere to land instead of silently doing nothing.
+        const auto after = offset_line_.lower_bound(file_off);
+        if (after != offset_line_.end())
+            line = after->second;
+        else
+            line = offset_line_.rbegin()->second;
     }
-    if (line < 0)
-        return;
     if (record) {
         history_.resize(history_at_ + (history_.empty() ? 0 : 1));
         if (history_.empty() || history_.back() != file_off)
@@ -475,6 +685,7 @@ void MainWindow::navigate_to_offset(uint64_t file_off, bool record)
     hex_->show_offset(file_off, size);
     if (centre_->currentWidget() == graph_)
         update_graph(file_off);
+    return true;
 }
 
 void MainWindow::navigate_to_line(int line)
@@ -494,17 +705,20 @@ void MainWindow::navigate_to_line(int line)
 
 void MainWindow::go_back()
 {
-    if (history_at_ > 0) {
+    if (history_at_ > 0 && navigate_to_offset(history_[history_at_ - 1], false)) {
         --history_at_;
-        navigate_to_offset(history_[history_at_], false);
+        back_action_->setEnabled(history_at_ > 0);
+        forward_action_->setEnabled(history_at_ + 1 < history_.size());
     }
 }
 
 void MainWindow::go_forward()
 {
-    if (history_at_ + 1 < history_.size()) {
+    if (history_at_ + 1 < history_.size() &&
+        navigate_to_offset(history_[history_at_ + 1], false)) {
         ++history_at_;
-        navigate_to_offset(history_[history_at_], false);
+        back_action_->setEnabled(history_at_ > 0);
+        forward_action_->setEnabled(history_at_ + 1 < history_.size());
     }
 }
 
@@ -570,7 +784,12 @@ uint64_t MainWindow::function_end(uint64_t function_off) const
 void MainWindow::update_graph(uint64_t file_off)
 {
     const auto function = function_at(file_off);
-    if (!function || *function == graph_function_)
+    if (!function) {
+        graph_->clear_graph(); // never show the previous file's graph
+        graph_function_ = no_offset;
+        return;
+    }
+    if (*function == graph_function_)
         return;
     graph_function_ = *function;
     const int blocks = graph_->build(session_, *function, function_end(*function));
@@ -588,6 +807,8 @@ void MainWindow::dragEnterEvent(QDragEnterEvent *event)
 void MainWindow::dropEvent(QDropEvent *event)
 {
     const QList<QUrl> urls = event->mimeData()->urls();
-    if (!urls.isEmpty())
+    if (!urls.isEmpty() && !urls.first().toLocalFile().isEmpty())
         open_file(urls.first().toLocalFile());
+    else
+        statusBar()->showMessage("Drop a local file", 3000);
 }

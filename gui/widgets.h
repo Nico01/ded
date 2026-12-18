@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -22,14 +23,23 @@ protected:
 };
 
 // The listing. Double-clicking (or Ctrl+clicking) a label name emits
-// labelActivated; the main window resolves and navigates to it.
+// labelActivated; the main window resolves and navigates to it. The
+// resolver tells the edit whether a word is a label it can follow:
+// when it is, the click is consumed here, because letting the base
+// class handle it after the navigation would re-select whatever word
+// the scroll put under the mouse and undo the jump.
 class ListingEdit : public QPlainTextEdit {
     Q_OBJECT
 public:
     explicit ListingEdit(QWidget *parent = nullptr);
 
+    void set_label_resolver(std::function<bool(const QString&, int)> resolver)
+    {
+        resolver_ = std::move(resolver);
+    }
+
 signals:
-    void labelActivated(const QString& name);
+    void labelActivated(const QString& name, int line);
 
 protected:
     void mouseDoubleClickEvent(QMouseEvent *event) override;
@@ -37,6 +47,7 @@ protected:
 
 private:
     QString word_at(const QPoint& pos) const;
+    std::function<bool(const QString&, int)> resolver_;
 };
 
 // Hex dump of the load image, synchronised with the listing selection:

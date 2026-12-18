@@ -59,18 +59,37 @@ int main(int argc, char *argv[])
     QStringList proto_files;
     const QStringList args = app.arguments().mid(1);
     for (int i = 0; i < args.size(); ++i) {
-        if (args[i] == "--sig" && i + 1 < args.size())
+        if ((args[i] == "--sig" || args[i] == "--proto" ||
+             args[i] == "--screenshot") &&
+            i + 1 >= args.size()) {
+            std::fprintf(stderr, "ded-gui: %s needs an argument\n",
+                         qPrintable(args[i]));
+            return 1;
+        }
+        if (args[i] == "--sig")
             sig_files << args[++i];
-        else if (args[i] == "--proto" && i + 1 < args.size())
+        else if (args[i] == "--proto")
             proto_files << args[++i];
-        else if (args[i] == "--screenshot" && i + 1 < args.size())
+        else if (args[i] == "--screenshot")
             screenshot = args[++i];
         else if (args[i] == "--graph")
             graph = true;
         else if (args[i] == "--dump-state")
             dump_state = true;
-        else
+        else if (args[i].startsWith('-')) {
+            std::fprintf(stderr,
+                         "ded-gui: unknown option %s\n"
+                         "usage: ded-gui [--sig FILE]... [--proto FILE]... "
+                         "[--dump-state | --screenshot OUT.png [--graph]] "
+                         "[executable]\n",
+                         qPrintable(args[i]));
+            return 1;
+        } else
             file = args[i];
+    }
+    if ((dump_state || !screenshot.isEmpty()) && file.isEmpty()) {
+        std::fprintf(stderr, "ded-gui: --dump-state/--screenshot need a file\n");
+        return 1;
     }
 
     MainWindow window;

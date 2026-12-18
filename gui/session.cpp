@@ -1,5 +1,6 @@
 #include "session.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
@@ -17,7 +18,7 @@ namespace {
 
 // Capture everything the core prints while `fn` runs.
 template <typename Fn>
-QString capture(Fn&& fn)
+std::string capture_bytes(Fn&& fn)
 {
     std::string text;
     set_output_sink([&text](std::string_view chunk) { text += chunk; });
@@ -28,7 +29,13 @@ QString capture(Fn&& fn)
         throw;
     }
     set_output_sink(nullptr);
-    return QString::fromStdString(text);
+    return text;
+}
+
+template <typename Fn>
+QString capture(Fn&& fn)
+{
+    return QString::fromStdString(capture_bytes(fn));
 }
 
 cs_opt_value syntax_value(const QString& syntax)
@@ -53,8 +60,14 @@ QString qs(const std::string& s) { return QString::fromStdString(s); }
 
 } // namespace
 
-bool Session::load(const QString& path, const GuiOptions& options, QString& error)
+bool Session::load(const QString& path, const GuiOptions& requested, QString& error)
 {
+    // Signature/prototype files need the analysis, as on the command
+    // line, where --sig/--proto imply -r: never silently ignore them
+    // because the Recursive box happens to be off.
+    GuiOptions options = requested;
+    if (!options.sig_files.empty() || !options.proto_files.empty())
+        options.recursive = true;
     try {
         // The core's Options is built from argv, exactly as the CLI
         // builds it; the GUI fabricates the equivalent argument list.
@@ -148,9 +161,21 @@ bool Session::load(const QString& path, const GuiOptions& options, QString& erro
         if (bin_->compiler)
             parts << qs(bin_->compiler->name);
         main_address.clear();
-        if (bin_->compiler && bin_->compiler->main)
-            main_address = qs(bin_->addr_str(bin_->compiler->main->first,
-                                             bin_->compiler->main->second));
+        if (bin_->compiler && bin_->compiler->main) {
+            // The compiler can name a main that is not in this file
+            // (the startup object of a library, where _main is an
+            // unresolved external): in recursive mode only claim a
+            // main the analysis actually reached and labelled. In
+            // linear mode there is no analysis to check against, so
+            // the compiler's word stands.
+            if (!result_)
+                main_address = qs(bin_->addr_str(bin_->compiler->main->first,
+                                                 bin_->compiler->main->second));
+            else
+                for (const auto& [off, label] : result_->labels)
+                    if (label.visited && label.name == "main")
+                        main_address = qs(bin_->addr_str(label.seg, label.off));
+        }
         if (!main_address.isEmpty())
             parts << QString("main %1").arg(main_address);
 
@@ -175,7 +200,9 @@ bool Session::load(const QString& path, const GuiOptions& options, QString& erro
         name_map_.clear();
         print_listing();
         return true;
-    } catch (const std::runtime_error& e) {
+    } catch (const std::exception& e) {
+        // Not only runtime_error: a corrupt file must be reported,
+        // never take the window down with it.
         error = qs(e.what());
         return false;
     }
@@ -191,12 +218,13 @@ void Session::set_syntax(const QString& syntax)
 void Session::print_listing()
 {
     dis_->set_syntax(syntax_value(options_.syntax));
-    listing_ = capture([&] {
+    listing_bytes_ = capture_bytes([&] {
         if (result_)
             rt_print(*bin_, *dis_, *result_, options_.syntax == "att");
         else
             ls_disasm(*bin_, *dis_);
     });
+    listing_ = QString::fromStdString(listing_bytes_);
     dis_->set_syntax(CS_OPT_SYNTAX_INTEL); // analysis/CFG decode in Intel
 }
 
@@ -257,14 +285,20 @@ std::vector<StringInfo> Session::strings() const
         StringInfo info;
         info.address = qs(bin_->addr_str(seg_off.first, seg_off.second));
         info.file_off = off;
-        const size_t len = std::min(lengths[off], bin_->data.size() - off);
+        const size_t len = off < bin_->data.size()
+                               ? std::min(lengths[off], bin_->data.size() - off)
+                               : 0;
         QString text;
         for (size_t i = 0; i < len; ++i) {
             const uint8_t c = bin_->data[off + i];
-            if (c == 0 || c == '$')
+            if (c == 0)
                 break;
             text += (c >= 0x20 && c < 0x7f) ? QChar(c) : QChar('.');
         }
+        // A '$' is stripped only when it is the terminator the length
+        // includes, not when a NUL-terminated string contains one.
+        if (len > 0 && bin_->data[off + len - 1] == '$' && text.endsWith('$'))
+            text.chop(1);
         info.text = text;
         out.push_back(info);
     }
@@ -302,18 +336,101 @@ QString Session::name_at(uint64_t file_off) const
 
 std::optional<uint64_t> Session::offset_of_name(const QString& name) const
 {
-    if (!result_)
+    if (!result_ || name.isEmpty())
         return std::nullopt;
     if (name_map_.empty()) {
         // Built once: the listing line map asks for every label line,
         // and a linear scan per line is quadratic on large files.
         for (const auto& [off, label] : result_->labels)
-            if (label.visited)
+            if (label.visited && !label_name(*bin_, label).empty())
                 name_map_.emplace(qs(label_name(*bin_, label)), off);
         for (const auto& [off, label] : result_->data)
             name_map_.emplace(qs(data_label_name(*bin_, label)), off);
+        // A string line prints str_<address> even when the data label
+        // at the same offset carries a public name.
+        for (const auto& [off, str] : result_->strings)
+            name_map_.emplace(
+                QString("str_%1").arg(qs(bin_->addr_str(str.seg, str.off))), off);
     }
     const auto it = name_map_.find(name);
     return it == name_map_.end() ? std::nullopt
                                  : std::optional<uint64_t>(it->second);
+}
+
+int Session::count_name(const QString& name) const
+{
+    if (!result_ || name.isEmpty())
+        return 0;
+    int count = 0;
+    for (const auto& [off, label] : result_->labels)
+        if (label.visited && qs(label_name(*bin_, label)) == name)
+            ++count;
+    for (const auto& [off, label] : result_->data)
+        if (qs(data_label_name(*bin_, label)) == name)
+            ++count;
+    return count;
+}
+
+std::vector<std::pair<QString, uint64_t>> Session::label_definitions() const
+{
+    std::vector<std::pair<QString, uint64_t>> out;
+    if (!result_)
+        return out;
+    for (const auto& [off, label] : result_->labels)
+        if (label.visited && !label_name(*bin_, label).empty())
+            out.emplace_back(qs(label_name(*bin_, label)), off);
+    for (const auto& [off, label] : result_->data) {
+        // A data label inside decoded code is not printed as a
+        // definition line (the dump only covers the gaps), and a
+        // string at the same offset prints its str_ line instead.
+        if (result_->code.count(off))
+            continue;
+        if (const auto str = result_->strings.find(off);
+            str != result_->strings.end())
+            out.emplace_back(
+                QString("str_%1").arg(qs(bin_->addr_str(str->second.seg,
+                                                        str->second.off))),
+                off);
+        else
+            out.emplace_back(qs(data_label_name(*bin_, label)), off);
+    }
+    for (const auto& [off, str] : result_->strings)
+        if (!result_->data.count(off) && !result_->code.count(off))
+            out.emplace_back(
+                QString("str_%1").arg(qs(bin_->addr_str(str.seg, str.off))), off);
+    std::sort(out.begin(), out.end(),
+              [](const auto& a, const auto& b) { return a.second < b.second; });
+    return out;
+}
+
+std::optional<uint64_t> Session::target_at_insn(uint64_t file_off,
+                                                const QString& name) const
+{
+    if (!result_)
+        return std::nullopt;
+    if (const auto it = result_->operand_labels.find(file_off);
+        it != result_->operand_labels.end())
+        for (const Analyzer::Operand_label& label : it->second)
+            if (name_at(label.target) == name)
+                return label.target;
+    const auto insn_it = result_->code.find(file_off);
+    if (insn_it == result_->code.end())
+        return std::nullopt;
+    // A call to an unresolved external holds only the addend: its
+    // apparent target is not a label, whatever sits there (as in
+    // rt_print).
+    for (uint64_t i = file_off + 1; i < file_off + insn_it->second.size; ++i)
+        if (bin_->import_name(i))
+            return std::nullopt;
+    const auto insn = dis_->make_insn();
+    uint64_t addr = insn_it->second.off;
+    const uint8_t *code = &bin_->data[file_off];
+    size_t size = bin_->fsize() - file_off;
+    if (!cs_disasm_iter(dis_->handle, &code, &size, &addr, insn.get()))
+        return std::nullopt;
+    if (const auto target = Analyzer::direct_target(dis_->handle, *bin_, *insn,
+                                                    insn_it->second.seg);
+        target && name_at(*target) == name)
+        return target;
+    return std::nullopt;
 }

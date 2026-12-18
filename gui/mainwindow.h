@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <map>
 #include <vector>
 
@@ -47,7 +48,18 @@ private:
     void reload();
     void refresh_panels();
     void build_line_map();
-    void navigate_to_offset(uint64_t file_off, bool record = true);
+    // False when there is nowhere to go (nothing loaded, no lines);
+    // an offset between lines lands on the nearest line at or after
+    // it, or the last line before it at the end of the image.
+    bool navigate_to_offset(uint64_t file_off, bool record = true);
+    // Resolve a clicked word in the context of its listing line:
+    // the definition on that line, the labelled target of the
+    // instruction on that line (which tells duplicate names apart),
+    // a label name, or a segment:offset address.
+    [[nodiscard]] std::optional<uint64_t> resolve_label(const QString& name,
+                                                        int line) const;
+    void sync_controls();
+    void drop_invalid_databases();
     void navigate_to_line(int line);
     void go_back();
     void go_forward();

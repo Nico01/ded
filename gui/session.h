@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <map>
+#include <utility>
 #include <vector>
 
 #include <QString>
@@ -69,6 +70,9 @@ public:
     [[nodiscard]] const QString& path() const { return path_; }
     [[nodiscard]] const QString& banner() const { return banner_; }
     [[nodiscard]] const QString& listing() const { return listing_; }
+    // The listing exactly as the core printed it, for export: the
+    // QString form cannot hold every byte a name might contain.
+    [[nodiscard]] const std::string& listing_bytes() const { return listing_bytes_; }
     [[nodiscard]] const QString& header() const { return header_; }
     [[nodiscard]] const QString& stats() const { return stats_; }
     [[nodiscard]] const GuiOptions& options() const { return options_; }
@@ -79,8 +83,24 @@ public:
     [[nodiscard]] std::vector<XrefInfo> xrefs_to(uint64_t file_off) const;
     // Name shown for a location, empty when it has none.
     [[nodiscard]] QString name_at(uint64_t file_off) const;
-    // File offset of a label/data name as printed, when known.
+    // File offset of a label/data name as printed, when known. A name
+    // can occur more than once (the same public in two library
+    // modules); this returns the first, count_name() says how many.
     [[nodiscard]] std::optional<uint64_t> offset_of_name(const QString& name) const;
+    [[nodiscard]] int count_name(const QString& name) const;
+    // Every label definition the listing prints, as (printed name,
+    // file offset) in file order, duplicates included: code labels,
+    // data labels and string lines. The line map matches definition
+    // lines against this in order, so duplicate names and names the
+    // printer did not invent (library, export and public names,
+    // .COM str_0x... names) all resolve to their own line.
+    [[nodiscard]] std::vector<std::pair<QString, uint64_t>> label_definitions() const;
+    // The labelled target of the instruction at `file_off` when it is
+    // called `name` (a branch/call target or a labelled operand):
+    // resolves a clicked name in context, which is the only way to
+    // tell duplicate names apart.
+    [[nodiscard]] std::optional<uint64_t> target_at_insn(uint64_t file_off,
+                                                         const QString& name) const;
 
     size_t function_count = 0;
     size_t instruction_count = 0;
@@ -97,6 +117,7 @@ private:
     QString path_;
     QString banner_;
     QString listing_;
+    std::string listing_bytes_;
     QString header_;
     QString stats_;
     mutable std::map<QString, uint64_t> name_map_; // label/data name -> offset

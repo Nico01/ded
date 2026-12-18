@@ -96,6 +96,19 @@ struct Operand_label {
     std::string suffix;
 };
 
+// A near indirect branch resolved from the static contents of a slot or
+// table (call/jmp word ptr [addr], [bx+table], [reg]). Certainty is
+// graded after the data references are collected: a slot no analysed
+// instruction writes is certain, a written one (or an assumed segment)
+// is probable. Writes from code that was not reached cannot be seen, so
+// the grade is evidence, not proof.
+struct Near_resolution {
+    uint64_t insn;      // file offset of the branch instruction
+    uint64_t slot;      // file offset of the slot/table read
+    size_t slot_size;   // bytes read (2 for a slot, entries*2 for a table)
+    bool assumed;       // the slot's segment was assumed
+};
+
 struct Result {
     std::map<uint64_t, Address> labels; // branch and call targets
     std::map<uint64_t, Insn> code;      // every instruction reached, by file offset
@@ -109,6 +122,10 @@ struct Result {
     size_t tables = 0;                  // jump tables resolved
     size_t table_entries = 0;           // entries followed through them
     size_t far_ptrs = 0;                // far pointers found in the data
+    std::vector<Near_resolution> near_res; // near indirect branches resolved statically
+    size_t near_certain = 0;            // ... through a slot never written
+    size_t near_probable = 0;           // ... through a written slot / assumed segment
+    size_t near_rejected = 0;           // slots read but not followed (zero, data, mid-insn)
     size_t handlers = 0;                // interrupt handlers installed with AH=25h
     size_t overlaps = 0;                // paths running into the middle of a decoded instruction
     size_t invalid = 0;                 // paths running into bytes that are not a valid instruction

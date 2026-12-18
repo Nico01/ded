@@ -31,6 +31,25 @@ and PowerBASIC startups are recognised, with the memory model and a
 `main` label when the startup calls main in the usual way. Nothing is
 reported when no signature matches.
 
+Near indirect branches are resolved from the static contents of the
+pointer they go through: `call word ptr [addr]`, `call [bx+2]` with
+bx holding a known table address (the vtable shape), a known register
+(`call cx`), near function-pointer tables like jump tables, and the
+linear-search dispatch idiom (`mov bx, keys / mov cx, N / loop` over
+a key table, then `jmp cs:[bx+2*N]` through the parallel targets).
+With DS unknown, DGROUP established from the startup
+(`mov dx, DGROUP / mov ds, dx`) is where slots and dispatch tables
+are read from. The target is seeded as a function (call) or label
+(jump) and the instruction is annotated with where it goes.
+Certainty is graded from the data cross-references: a slot no
+analysed instruction writes is marked `(certain)`, a written slot
+or an assumed segment `(probable)` — writes from code that was not
+reached cannot be seen, so the grade is evidence, not proof. A zero
+slot, or one pointing into data or the middle of an instruction, is
+reported and not followed. Slots on the stack and registers of
+unknown value stay unresolved. This is recursive mode only; linear
+sweep is unchanged.
+
 Data locations the code refers to are labelled in the listing
 (`data_...`, `str_...` for recognised strings, the public name for OMF
 data publics) with their cross-references: who reads, writes or takes

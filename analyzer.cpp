@@ -308,18 +308,34 @@ void track(Values& v, const cs_insn& insn, uint64_t addr, const Binary& b, uint1
     uint16_t imm;
     uint8_t byte;
 
+    // xchg swaps the tracked values whole, scale included: the
+    // `shl ax, 1 / xchg ax, bx / jmp cs:[bx+table]` idiom depends on it
+    if (insn.id == X86_INS_XCHG && x.op_count == 2 &&
+        x.operands[0].type == X86_OP_REG && x.operands[1].type == X86_OP_REG &&
+        reg_index(x.operands[0].reg) >= 0 && reg_index(x.operands[1].reg) >= 0) {
+        const int a = reg_index(x.operands[0].reg);
+        const int c = reg_index(x.operands[1].reg);
+        // src stays the register the value was derived from, so a
+        // range check on it still matches after the swap
+        std::swap(v.r[a], v.r[c]);
+        return;
+    }
+
     auto set = [&](int i, uint16_t value, int src = -1, uint16_t scale = 1, uint16_t add = 0)
     {
         v.r[i] = Value { true, value, src, scale, add, false, std::nullopt, -1, {} };
     };
 
-    // reg = factor * reg, whatever reg held
+    // reg = factor * reg, whatever reg held. Any addend from before
+    // the scaling (`sub ax, 'c'` then `shl ax, 1`) is an index bias
+    // the table displacement already compensates, so it is dropped;
+    // addends after scaling accumulate through offset() below.
     auto scale = [&](int i, uint16_t factor)
     {
         Value old = v.r[i];
         v.r[i] = Value { old.known, static_cast<uint16_t>(old.value * factor),
                          old.src < 0 ? i : old.src, static_cast<uint16_t>(old.scale * factor),
-                         static_cast<uint16_t>(old.add * factor), false, std::nullopt, -1, {} };
+                         0, false, std::nullopt, -1, {} };
     };
 
     auto offset = [&](int i, uint16_t delta)
@@ -535,6 +551,112 @@ uint16_t read16(const Binary& b, uint64_t file)
     return b.data[file] | (b.data[file + 1] << 8);
 }
 
+// The instructions just before `addr` in the same segment, nearest
+// last, decoded again. The block tracking in annotate() forgets
+// everything at a label, which is exactly where a dispatch branch
+// sits; the idioms that set it up (linear search, repne scasb) are
+// recognised from this instead.
+std::vector<Past> backward(const Binary& b, csh handle, const Analyzer::Result& r,
+                           uint64_t addr, size_t max_insns)
+{
+    std::vector<Past> out;
+    auto it = r.code.find(addr);
+    if (it == r.code.begin() || it == r.code.end())
+        return out;
+    const auto probe = cs_malloc(handle);
+    uint64_t expected = addr;
+    while (it != r.code.begin() && out.size() < max_insns) {
+        --it;
+        if (it->first + it->second.size != expected)
+            break;
+        expected = it->first;
+        if (!decode(b, handle, it->first, it->second.off, probe))
+            break;
+        Past p{it->second.off, probe->id, probe->size, probe->detail->x86.op_count, {}};
+        for (int i = 0; i < p.op_count && i < 8; ++i)
+            p.operands[i] = probe->detail->x86.operands[i];
+        out.push_back(p);
+    }
+    cs_free(probe, 1);
+    std::ranges::reverse(out);
+    return out;
+}
+
+// The DGROUP segment value of an MZ program, from the startup: the
+// relocated immediate loaded into DS (`mov dx, DGROUP / mov ds, dx`,
+// the Microsoft `mov ss, di / push ss / pop ds`, or `mov ds, [word]`
+// with the word relocated). NE/OMF have it in the header instead.
+// With DS unknown at a reference, DGROUP is the assumption that makes
+// near slots and dispatch tables readable; the code segment is not.
+std::optional<uint16_t> establish_dgroup(const Binary& b, csh handle)
+{
+    if (const auto seg = b.data_seg())
+        return seg;
+    if (b.type != Bin_type::Exe)
+        return std::nullopt;
+    std::map<uint16_t, int> votes;
+    std::array<std::optional<uint16_t>, 8> regs{};
+    std::optional<uint16_t> ss;
+    std::vector<std::optional<uint16_t>> stack;
+    const auto probe = cs_malloc(handle);
+    uint16_t off = b.entry_off;
+    for (int n = 0; n < 128; ++n) {
+        const auto at = b.to_file(b.entry_seg, off);
+        if (!at || !decode(b, handle, *at, off, probe))
+            break;
+        const cs_x86& x = probe->detail->x86;
+        const uint64_t addr = *at;
+        auto reloc_imm = [&]() -> std::optional<uint16_t> {
+            if (x.op_count == 2 && x.operands[1].type == X86_OP_IMM &&
+                b.reloc.contains(addr + probe->size - 2))
+                return static_cast<uint16_t>(x.operands[1].imm);
+            return std::nullopt;
+        };
+        if (probe->id == X86_INS_MOV && x.op_count == 2 &&
+            x.operands[0].type == X86_OP_REG && reg_index(x.operands[0].reg) >= 0)
+            regs[reg_index(x.operands[0].reg)] = reloc_imm();
+        else if (probe->id == X86_INS_MOV && x.op_count == 2 &&
+                 x.operands[0].type == X86_OP_REG && x.operands[0].reg == X86_REG_DS &&
+                 x.operands[1].type == X86_OP_REG && reg_index(x.operands[1].reg) >= 0) {
+            if (const auto v = regs[reg_index(x.operands[1].reg)])
+                ++votes[*v];
+        } else if (probe->id == X86_INS_MOV && x.op_count == 2 &&
+                   x.operands[0].type == X86_OP_REG && x.operands[0].reg == X86_REG_SS &&
+                   x.operands[1].type == X86_OP_REG && reg_index(x.operands[1].reg) >= 0)
+            ss = regs[reg_index(x.operands[1].reg)];
+        else if (probe->id == X86_INS_MOV && x.op_count == 2 &&
+                 x.operands[0].type == X86_OP_REG && x.operands[0].reg == X86_REG_DS &&
+                 x.operands[1].type == X86_OP_MEM &&
+                 x.operands[1].mem.base == X86_REG_INVALID &&
+                 x.operands[1].mem.index == X86_REG_INVALID) {
+            if (const auto w = b.to_file(b.entry_seg,
+                                         static_cast<uint16_t>(x.operands[1].mem.disp));
+                w && b.reloc.contains(*w) && *w + 2 <= b.fsize())
+                ++votes[read16(b, *w)];
+        } else if (probe->id == X86_INS_PUSH && x.op_count == 1 &&
+                   x.operands[0].type == X86_OP_REG && x.operands[0].reg == X86_REG_SS)
+            stack.push_back(ss);
+        else if (probe->id == X86_INS_POP && x.op_count == 1 &&
+                 x.operands[0].type == X86_OP_REG && x.operands[0].reg == X86_REG_DS) {
+            if (!stack.empty() && stack.back())
+                ++votes[*stack.back()];
+            if (!stack.empty())
+                stack.pop_back();
+        }
+        if (off + probe->size > 0xffff)
+            break;
+        off += probe->size;
+    }
+    cs_free(probe, 1);
+    // A zero vote is the load segment itself, not DGROUP: large-model
+    // startups load DS with per-module segments and the vote lands on
+    // a relocated zero. Seeding slots from segment 0 is garbage.
+    votes.erase(0);
+    if (votes.empty())
+        return std::nullopt;
+    return std::ranges::max_element(votes, {}, &decltype(votes)::value_type::second)->first;
+}
+
 // ---- Data cross-references ----
 
 // Label names must be one token
@@ -661,7 +783,7 @@ uint16_t read16(const Binary& b, uint64_t file);
 
 size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
                     const cs_insn& insn, uint64_t addr, const Values& v, const std::vector<Past>& past,
-                    Analyzer::Insn& in)
+                    Analyzer::Insn& in, std::optional<uint16_t> try_seg = std::nullopt)
 {
     const cs_x86& x = insn.detail->x86;
 
@@ -695,6 +817,11 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
             seg = *data_seg;
             assumed = b.ne ? " (DS unknown, table assumed in the automatic data segment)"
                            : " (DS unknown, table assumed in DGROUP)";
+        } else if (try_seg) {
+            // DGROUP established from the startup: dispatch tables live
+            // there, and the entries validate the assumption
+            seg = *try_seg;
+            assumed = " (DS unknown, table assumed in DGROUP)";
         } else {
             // DS is not known. Tables in the code segment are common enough
             // to be worth trying, and the note says it is an assumption.
@@ -754,12 +881,34 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     const uint64_t file = *at;
 
     size_t count = table_size(past, scaled, idx.src);
+    bool checked = count != 0;
+
+    if (count == 0) {
+        // The bound may sit before the label the branch is at, where
+        // the block tracking forgot it: a cmp/jae range check, or the
+        // printf dispatch shape `mov cx, N / repne scasb` whose count
+        // becomes the index
+        const std::vector<Past> before = backward(b, handle, r, addr, 24);
+        count = table_size(before, scaled, idx.src);
+        for (size_t i = 0; count == 0 && i < before.size(); ++i) {
+            if (before[i].id != X86_INS_SCASB)
+                continue;
+            for (size_t j = i; j-- > 0 && i - j <= 4;) {
+                uint16_t n;
+                if (before[j].id == X86_INS_MOV && before[j].op_count == 2 &&
+                    before[j].operands[0].type == X86_OP_REG &&
+                    before[j].operands[0].reg == X86_REG_CX &&
+                    imm_value(before[j].operands[1], n) && n >= 1 && n <= 1024)
+                    count = n;
+            }
+        }
+        checked = count != 0;
+    }
 
     if (count == 0)
         count = 64; // no range check: read on while the entries look like code
 
     std::vector<std::pair<Loc, uint64_t>> targets;
-    bool checked = table_size(past, scaled, idx.src) != 0;
 
     for (size_t i = 0; i < count; ++i) {
         uint64_t at = file + i * entry;
@@ -815,6 +964,12 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
 
     r.tables += 1;
     r.table_entries += targets.size();
+
+    // A near table's certainty (slot written or not) is graded once the
+    // data references are known; see grade_near()
+    if (entry == 2)
+        r.near_res.push_back(Analyzer::Near_resolution{addr, file, targets.size() * 2,
+                                                       assumed[0] != '\0'});
 
     return targets.size();
 }
@@ -905,6 +1060,293 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
     return true;
 }
 
+
+// The linear-search dispatch idiom: a key table is scanned with
+// `mov bx, keys / mov cx, N / loop: cmp cs:[bx], ax / je hit /
+// add bx, 2 / loop`, and the hit jumps through the parallel target
+// table right after the keys: `jmp cs:[bx + 2*N]`. The register's
+// value at the branch is one of N known slots, so every target is
+// static. Recognised from the instructions before the branch, since
+// the block tracking forgets the setup at the loop label.
+bool follow_linear(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
+                   const cs_insn& insn, uint64_t addr, const Values& v, Analyzer::Insn& in,
+                   const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup)
+{
+    const cs_x86& x = insn.detail->x86;
+    if ((insn.id != X86_INS_JMP && insn.id != X86_INS_CALL) || x.op_count != 1 ||
+        x.operands[0].type != X86_OP_MEM || x.operands[0].size != 2)
+        return false;
+    const x86_op_mem& m = x.operands[0].mem;
+    const int base = reg_index(m.base);
+    if (base < 0 || reg_index(m.index) >= 0 || m.disp < 0 || m.disp > 0x1000)
+        return false;
+
+    uint16_t seg;
+    bool assumed = false;
+    if (m.segment == X86_REG_CS)
+        seg = in.seg;
+    else if (m.segment == X86_REG_DS || m.segment == X86_REG_INVALID) {
+        if (b.type == Bin_type::Com)
+            seg = 0;
+        else if (v.ds.known)
+            seg = v.ds.value;
+        else if (dgroup) {
+            seg = *dgroup;
+            assumed = true;
+        } else
+            return false;
+    } else
+        return false;
+
+    std::optional<uint16_t> table_base;
+    uint16_t step = 0;
+    size_t count = 0;
+    bool looped = false;
+    for (const Past& p : backward(b, handle, r, addr, 16)) {
+        uint16_t imm;
+        if (p.id == X86_INS_MOV && p.op_count == 2 && p.operands[0].type == X86_OP_REG &&
+            reg_index(p.operands[0].reg) == base && imm_value(p.operands[1], imm))
+            table_base = imm;
+        else if (p.id == X86_INS_MOV && p.op_count == 2 &&
+                 p.operands[0].type == X86_OP_REG && p.operands[0].reg == X86_REG_CX &&
+                 imm_value(p.operands[1], imm) && imm >= 1 && imm <= 1024)
+            count = imm;
+        else if (p.id == X86_INS_ADD && p.op_count == 2 &&
+                 p.operands[0].type == X86_OP_REG && reg_index(p.operands[0].reg) == base &&
+                 imm_value(p.operands[1], imm) && (imm == 2 || imm == 4))
+            step = imm;
+        else if (p.id == X86_INS_LOOP || p.id == X86_INS_LOOPE || p.id == X86_INS_LOOPNE)
+            looped = true;
+    }
+    if (!table_base || !step || !count || !looped)
+        return false;
+
+    std::vector<std::pair<Loc, uint64_t>> targets;
+    uint64_t first_slot = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uint16_t slot_off = static_cast<uint16_t>(*table_base + m.disp + i * step);
+        const auto slot = b.to_file(seg, slot_off);
+        if (!slot || *slot + 2 > b.fsize() || *slot < b.image)
+            return false;
+        if (i == 0)
+            first_slot = *slot;
+        const Loc target{in.seg, read16(b, *slot)};
+        const auto to = b.to_file(target.seg, target.off);
+        if (!to || *to < b.image || target.off == 0 ||
+            (owned[*to] && !r.code.contains(*to)) || r.data.contains(*to) ||
+            r.strings.contains(*to))
+            return false;
+        if (!r.code.contains(*to)) {
+            const auto probe = cs_malloc(handle);
+            const bool ok = decode(b, handle, *to, target.off, probe);
+            cs_free(probe, 1);
+            if (!ok)
+                return false;
+        }
+        targets.emplace_back(target, *to);
+    }
+    if (targets.size() < 2)
+        return false;
+
+    in.note = std::format("; linear-search table at {}, {} entries",
+                          b.addr_str(seg, static_cast<uint16_t>(*table_base + m.disp)),
+                          targets.size());
+    add_data_ref(r, first_slot, seg, static_cast<uint16_t>(*table_base + m.disp),
+                 Analyzer::DataXRef{addr, in.seg, in.off, cs_insn_name(handle, insn.id),
+                                    Analyzer::Data_ref::Table, assumed});
+    r.near_res.push_back(Analyzer::Near_resolution{addr, first_slot, targets.size() * 2,
+                                                   assumed});
+    for (auto& [target, to] : targets) {
+        add_label(r, handle, insn, addr, in.seg, target, to,
+                  insn.id == X86_INS_CALL ? Analyzer::Address_type::Call
+                                          : Analyzer::Address_type::Jump);
+        work.push_back(target);
+    }
+    r.tables += 1;
+    r.table_entries += targets.size();
+    return true;
+}
+
+// A near branch or call through a pointer whose static contents are
+// known: `call word ptr [addr]`, `call [bx+2]` with bx holding a known
+// table address (the vtable shape), `call [bx+si]` with both known, or
+// `call reg` with a known value. The word in the slot is the target
+// offset in the current segment (DCC thesis 4.1.3). It is followed only
+// when it lands on plausible code: a zero slot, a target in known data
+// or in the middle of a decoded instruction, or bytes that do not
+// decode are reported and not seeded. Whether the slot is ever written
+// (certain vs probable) is graded later, in grade_near().
+bool follow_near(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
+                 const cs_insn& insn, uint64_t addr, const Values& v, Analyzer::Insn& in,
+                 const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup)
+{
+    const cs_x86& x = insn.detail->x86;
+    const bool is_call = insn.id == X86_INS_CALL;
+    if (!is_call && insn.id != X86_INS_JMP)
+        return false;
+    if (x.op_count != 1)
+        return false;
+
+    uint16_t target_off;
+    std::string via;
+    std::optional<uint64_t> slot_file;
+    uint16_t slot_seg = 0;
+    uint16_t slot_off = 0;
+    bool assumed = false;
+    bool direct = false;
+
+    if (x.operands[0].type == X86_OP_REG) {
+        const int reg = reg_index(x.operands[0].reg);
+        if (reg < 0 || !v.r[reg].known || v.r[reg].segment)
+            return false;
+        target_off = v.r[reg].value;
+        via = std::format("register {}", cs_reg_name(handle, x.operands[0].reg));
+    } else if (x.operands[0].type == X86_OP_MEM && x.operands[0].size == 2) {
+        const x86_op_mem& m = x.operands[0].mem;
+        const int base = reg_index(m.base);
+        const int index = reg_index(m.index);
+        if (m.base == X86_REG_SP || m.index == X86_REG_SP)
+            return false; // stack slot: contents are runtime state
+        uint32_t off = static_cast<uint32_t>(m.disp) & 0xffff;
+        for (const int reg : {base, index}) {
+            if (reg < 0)
+                continue;
+            // An unknown or scaled register is a table index, which
+            // follow_table() already had its chance at
+            if (!v.r[reg].known || v.r[reg].segment)
+                return false;
+            off = (off + v.r[reg].value) & 0xffff;
+        }
+        direct = base < 0 && index < 0;
+        const bool bp_based = m.base == X86_REG_BP || m.index == X86_REG_BP;
+        Seg_res sr = data_segment(b, m.segment, v, in.seg, bp_based);
+        // An ss: slot with no BP/SP involved is a DGROUP variable in
+        // the small model (SS = DGROUP), not stack state
+        if (!sr.ok && m.segment == X86_REG_SS && dgroup && !bp_based)
+            sr = Seg_res{true, *dgroup, true};
+        if (!sr.ok)
+            return false;
+        // DS unknown: DGROUP established from the startup is where the
+        // slot lives, not the code segment data_segment() assumed
+        if (sr.assumed && dgroup && !b.data_seg() &&
+            (m.segment == X86_REG_DS || m.segment == X86_REG_INVALID))
+            sr.seg = *dgroup;
+        slot_seg = sr.seg;
+        slot_off = static_cast<uint16_t>(off);
+        assumed = sr.assumed;
+        const auto at = b.to_file(slot_seg, slot_off);
+        if (!at || *at + 2 > b.fsize() || *at < b.image)
+            return false;
+        slot_file = *at;
+        target_off = read16(b, *at);
+        via = std::format("near pointer at {}", b.addr_str(slot_seg, slot_off));
+    } else {
+        return false;
+    }
+
+    const Loc target{in.seg, target_off};
+    const auto to = b.to_file(target.seg, target.off);
+
+    // Why the static target is not followed, if it is not. A rejection is
+    // only reported when the slot itself is certainly placed: with an
+    // assumed segment the word read may not be the pointer at all.
+    const char *reject = nullptr;
+    if (slot_file && target_off == 0)
+        reject = "is zero";
+    else if (!to || *to < b.image)
+        reject = "points outside the image";
+    else if (owned[*to] && !r.code.contains(*to))
+        reject = "points into the middle of an instruction";
+    else if (r.data.contains(*to) || r.strings.contains(*to))
+        reject = "points into data";
+    else if (!r.code.contains(*to) && [&] {
+                 // Printable text ending in a terminator is a string the
+                 // DOS tracking has not seen, not a function prologue
+                 size_t n = 0;
+                 while (*to + n < b.fsize() && b.data[*to + n] >= 0x20 &&
+                        b.data[*to + n] < 0x7f)
+                     ++n;
+                 return n >= 4 && *to + n < b.fsize() &&
+                        (b.data[*to + n] == 0 || b.data[*to + n] == '$');
+             }())
+        reject = "points into text data";
+    else if (!r.code.contains(*to) && *to + 4 <= b.fsize() &&
+             read16(b, *to) == 0 && read16(b, *to + 2) == 0)
+        reject = "points into zero-filled data";
+    else if (assumed && !b.data_seg() && !dgroup && !r.code.contains(*to))
+        // DS unknown and assumed to be the code segment: the word read
+        // may be code bytes reinterpreted, not a pointer. Only a target
+        // already known to be code is evidence enough. (NE autodata /
+        // OMF DGROUP is where DS points unless changed: a slot there is
+        // real data and needs no such guard.)
+        reject = "rests on an assumed segment";
+    else if (!r.code.contains(*to)) {
+        const auto probe = cs_malloc(handle);
+        const bool ok = decode(b, handle, *to, target_off, probe);
+        cs_free(probe, 1);
+        if (!ok)
+            reject = "does not decode as an instruction";
+    }
+
+    if (reject) {
+        if (!assumed) {
+            in.note = slot_file && target_off == 0
+                ? std::format("; {} is zero, not followed", via)
+                : std::format("; {} {} -> {}, not followed", via, reject,
+                              b.addr_str(target.seg, target.off));
+            ++r.near_rejected;
+            return true;
+        }
+        return false;
+    }
+
+    in.note = std::format("; {} -> {}", via, b.addr_str(target.seg, target.off));
+
+    if (slot_file) {
+        add_data_ref(r, *slot_file, slot_seg, slot_off,
+                     Analyzer::DataXRef{addr, in.seg, in.off, cs_insn_name(handle, insn.id),
+                                        Analyzer::Data_ref::Pointer, assumed});
+        if (direct)
+            add_operand_label(r, addr, 0,
+                              static_cast<uint16_t>(x.operands[0].mem.disp), *slot_file);
+        r.near_res.push_back(Analyzer::Near_resolution{addr, *slot_file, 2, assumed});
+    } else {
+        // A register value tracked in the block: no slot to be written
+        r.near_res.push_back(Analyzer::Near_resolution{addr, 0, 0, false});
+    }
+
+    add_label(r, handle, insn, addr, in.seg, target, *to,
+              is_call ? Analyzer::Address_type::Call : Analyzer::Address_type::Jump);
+    work.push_back(target);
+    return true;
+}
+
+// Grade the near resolutions now that every data reference is known: a
+// slot/table no analysed instruction writes is certain; a written one,
+// or one whose segment had to be assumed, is probable. The grade goes
+// on the instruction's note and into the -v counts.
+void grade_near(Analyzer::Result& r)
+{
+    for (const Analyzer::Near_resolution& res : r.near_res) {
+        bool probable = res.assumed;
+        if (res.slot_size > 0) {
+            // Writes to the slot, to a table entry, or overlapping the
+            // slot from just before it
+            const uint64_t from = res.slot > 3 ? res.slot - 3 : 0;
+            for (auto it = r.data.lower_bound(from);
+                 it != r.data.end() && it->first < res.slot + res.slot_size; ++it)
+                for (const Analyzer::DataXRef& x : it->second.xref)
+                    if (x.address != res.insn &&
+                        (x.kind == Analyzer::Data_ref::Write ||
+                         x.kind == Analyzer::Data_ref::ReadWrite))
+                        probable = true;
+        }
+        auto in = r.code.find(res.insn);
+        if (in != r.code.end())
+            in->second.note += probable ? " (probable)" : " (certain)";
+        ++(probable ? r.near_probable : r.near_certain);
+    }
+}
 
 // DOS calls that take a pointer in DS:DX. With AH, DX and DS known, the
 // string they point at can be marked as such, and a handler installed with
@@ -1017,7 +1459,8 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
 // and resolve indirect branches through jump tables. A label found after its
 // instruction was decoded makes the registers unknown there: if that turns an
 // exit into an ordinary call, the code after it must be explored.
-bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r, std::deque<Loc>& work)
+bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r, std::deque<Loc>& work,
+              const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup)
 {
     const csh handle = d.handle;
     const auto insn = d.make_insn();
@@ -1031,6 +1474,16 @@ bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& 
     size_t unresolved = 0;
 
     for (auto& [addr, in] : r.code) {
+        // A dispatch branch often sits on a label, where the tracking
+        // is reset; the fallthrough values that set it up are kept for
+        // one retry below, graded probable since other paths join here
+        Values fall_values;
+        std::vector<Past> fall_past;
+        const bool at_label = falls && addr == expected && r.labels.contains(addr);
+        if (at_label) {
+            fall_values = values;
+            fall_past = past;
+        }
         if (!falls || addr != expected || r.labels.contains(addr)) {
             reg.invalidate();
             values.clear();
@@ -1073,10 +1526,21 @@ bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& 
                         in.note = import_note(b, *name);
                 }
 
-                if (in.note.empty() &&
-                    (follow_table(b, handle, r, work, *insn, addr, values, past, in) > 0 ||
-                     follow_far(b, handle, r, work, *insn, addr, values, in)))
+                auto resolve = [&](const Values& vals, const std::vector<Past>& hist) {
+                    return (dgroup && !vals.ds.known &&
+                            follow_table(b, handle, r, work, *insn, addr, vals, hist, in, dgroup) > 0) ||
+                           follow_table(b, handle, r, work, *insn, addr, vals, hist, in) > 0 ||
+                           follow_far(b, handle, r, work, *insn, addr, vals, in) ||
+                           follow_linear(b, handle, r, work, *insn, addr, vals, in, owned, dgroup) ||
+                           follow_near(b, handle, r, work, *insn, addr, vals, in, owned, dgroup);
+                };
+                if (in.note.empty() && resolve(values, past))
                     changed = true;
+                else if (in.note.empty() && at_label && resolve(fall_values, fall_past)) {
+                    changed = true;
+                    if (!r.near_res.empty() && r.near_res.back().insn == addr)
+                        r.near_res.back().assumed = true; // fallthrough path only
+                }
 
                 if (in.note.empty())
                     ++unresolved;
@@ -1502,9 +1966,10 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
         ++r.far_ptrs;
     }
 
+    const std::optional<uint16_t> dgroup = establish_dgroup(b, d.handle);
     do {
         explore(b, d, r, owned, work);
-    } while (annotate(b, d, r, work));
+    } while (annotate(b, d, r, work, owned, dgroup));
 
     for (auto& [addr, label] : r.labels) {
         label.visited = r.code.contains(addr);
@@ -1512,6 +1977,7 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
     }
 
     collect_data_refs(b, d, r, owned);
+    grade_near(r);
 
     return r;
 }

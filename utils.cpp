@@ -113,6 +113,9 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
     err("; Code: {} instructions, {} bytes\n", r.code.size(), bytes);
     err("; Jump tables: {}, {} entries followed - far pointers in the data: {}\n",
         r.tables, r.table_entries, r.far_ptrs);
+    if (!r.near_res.empty() || r.near_rejected)
+        err("; Near indirect: {} resolved ({} certain, {} probable), {} not followed\n",
+            r.near_res.size(), r.near_certain, r.near_probable, r.near_rejected);
     err("; Strings: {} - interrupt handlers installed: {}\n", r.strings.size(), r.handlers);
     err("; Data labels: {} - data references: {}\n", r.data.size(), r.data_refs);
     if (r.sig_used)

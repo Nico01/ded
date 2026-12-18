@@ -56,8 +56,16 @@ void print_string(const Binary& b, const Analyzer::Result& r, uint64_t from,
         }
     }
 
-    out("\n; str_{}: \"{}\"", b.addr_str(str.seg, str.off), text);
-    if (const auto label = r.data.find(from); label != r.data.end()) {
+    // A user rename is the definition name, as in operands; the
+    // generated str_ name otherwise (a public name at the same
+    // offset keeps the str_ line it has always had)
+    const auto label = r.data.find(from);
+    if (label != r.data.end() && !label->second.user_name.empty())
+        out("\n; {}: \"{}\" (renamed by user annotation)",
+            label->second.user_name, text);
+    else
+        out("\n; str_{}: \"{}\"", b.addr_str(str.seg, str.off), text);
+    if (label != r.data.end()) {
         if (!label->second.type_note.empty())
             out(" : {}", label->second.type_note);
         print_data_xref(b, label->second);
@@ -183,6 +191,12 @@ void dump_data(const Binary& b, const Analyzer::Result& r, uint64_t from, uint64
         if (const auto cit = r.user_comments.upper_bound(from);
             cit != r.user_comments.end())
             boundary = std::min(boundary, cit->first);
+        // A user-named location inside a string gets its label
+        // line there, splitting the string like a comment does,
+        // instead of vanishing inside it
+        if (const auto dit2 = r.data.upper_bound(from);
+            dit2 != r.data.end() && !dit2->second.user_name.empty())
+            boundary = std::min(boundary, dit2->first);
         for (const auto& [begin, end] : r.forced_data)
             if (begin > from)
                 boundary = std::min(boundary, begin);

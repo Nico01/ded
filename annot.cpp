@@ -3,8 +3,11 @@
 #include <charconv>
 #include <format>
 #include <fstream>
+#include <ranges>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "analyzer.h"
 #include "annot.h"
@@ -54,18 +57,6 @@ uint32_t parse_length(const std::string& text, const std::string& source)
         value == 0)
         fail(source, std::format("bad data length '{}'", text));
     return value;
-}
-
-void check_duplicate_name(const Set& set, const Entry& entry)
-{
-    if (entry.kind != Kind::Name)
-        return;
-    for (const Entry& old : set.entries)
-        if (old.kind == Kind::Name && old.text == entry.text &&
-            (old.seg != entry.seg || old.off != entry.off))
-            fail(entry.source,
-                 std::format("duplicate name '{}' (already used at {})", entry.text,
-                             old.source));
 }
 
 } // namespace
@@ -139,10 +130,41 @@ void load_file(const std::string& path, Set& set)
     if (!f.is_open())
         throw std::runtime_error{std::format("Error {}: No such file or directory", path)};
 
+    // Indexes over the entries already loaded (this file and any
+    // --annot files before it), so loading stays linear however
+    // many annotations there are. Segment aliases of one location
+    // cannot be told apart here -- that needs the binary -- so
+    // resolve() warns about those instead.
+    struct NameAt {
+        uint16_t seg;
+        uint16_t off;
+        std::string text;
+        std::string source;
+    };
+    std::unordered_set<std::string> seen;
+    std::unordered_map<std::string, NameAt> name_by_text;
+    std::unordered_map<uint32_t, NameAt> name_by_addr;
+    const auto entry_key = [](const Entry& e) {
+        return std::format("{}:{}:{}:{}:{}", static_cast<int>(e.kind), e.seg, e.off,
+                           e.length, e.text);
+    };
+    const auto index = [&](const Entry& e) {
+        seen.insert(entry_key(e));
+        if (e.kind == Kind::Name) {
+            name_by_text.emplace(e.text, NameAt{e.seg, e.off, e.text, e.source});
+            name_by_addr.emplace((uint32_t{e.seg} << 16) | e.off,
+                                 NameAt{e.seg, e.off, e.text, e.source});
+        }
+    };
+    for (const Entry& e : set.entries)
+        index(e);
+
     std::string line;
     size_t lineno = 0;
     while (std::getline(f, line)) {
         ++lineno;
+        if (lineno == 1 && line.starts_with("\xef\xbb\xbf"))
+            line.erase(0, 3); // a BOM from a Windows editor
         const std::string source = std::format("{}:{}", path, lineno);
         const std::string stripped = trim(line);
         if (stripped.empty() || stripped.starts_with('#'))
@@ -193,15 +215,25 @@ void load_file(const std::string& path, Set& set)
                                      kind));
         }
 
-        check_duplicate_name(set, entry);
+        if (entry.kind == Kind::Name) {
+            if (const auto it = name_by_text.find(entry.text);
+                it != name_by_text.end() &&
+                (it->second.seg != entry.seg || it->second.off != entry.off))
+                fail(entry.source,
+                     std::format("duplicate name '{}' (already used at {})",
+                                 entry.text, it->second.source));
+            if (const auto it =
+                    name_by_addr.find((uint32_t{entry.seg} << 16) | entry.off);
+                it != name_by_addr.end() && it->second.text != entry.text)
+                fail(entry.source,
+                     std::format("address already named '{}' at {}",
+                                 it->second.text, it->second.source));
+        }
         // The same annotation twice is one annotation
-        bool duplicate = false;
-        for (const Entry& old : set.entries)
-            duplicate = duplicate || (old.kind == entry.kind && old.seg == entry.seg &&
-                                      old.off == entry.off && old.text == entry.text &&
-                                      old.length == entry.length);
-        if (!duplicate)
+        if (seen.insert(entry_key(entry)).second) {
+            index(entry);
             set.entries.push_back(std::move(entry));
+        }
     }
     set.files.push_back(path);
 }
@@ -239,24 +271,27 @@ void save_file(const std::string& path, const Set& set)
 
 bool Resolved::is_data(uint64_t file) const
 {
-    for (const auto& [begin, end] : data_ranges)
-        if (file >= begin && file < end)
-            return true;
-    return false;
+    // data_ranges is merged and sorted: only the last range
+    // starting at or before `file` can contain it
+    const auto it = std::ranges::upper_bound(
+        data_ranges, file, {}, &std::pair<uint64_t, uint64_t>::first);
+    return it != data_ranges.begin() && file < std::prev(it)->second;
 }
 
 bool Resolved::touches_data(uint64_t file, uint64_t size) const
 {
-    for (const auto& [begin, end] : data_ranges)
-        if (file < end && begin < file + size)
-            return true;
-    return false;
+    const auto it = std::ranges::upper_bound(
+        data_ranges, file, {}, &std::pair<uint64_t, uint64_t>::first);
+    if (it != data_ranges.begin() && file < std::prev(it)->second)
+        return true;
+    return it != data_ranges.end() && it->first < file + size;
 }
 
 Resolved resolve(const Binary& b, const Set& set)
 {
     Resolved out;
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    std::unordered_set<uint64_t> code_seen;
 
     for (const Entry& e : set.entries) {
         const auto file = b.to_file(e.seg, e.off);
@@ -268,7 +303,9 @@ Resolved resolve(const Binary& b, const Set& set)
         }
         switch (e.kind) {
         case Kind::Code:
-            out.code.push_back({*file, e.seg, e.off});
+            // The same location through a segment alias is one seed
+            if (code_seen.insert(*file).second)
+                out.code.push_back({*file, e.seg, e.off, e.source});
             break;
         case Kind::Data: {
             const uint64_t end = std::min<uint64_t>(*file + e.length, b.fsize());
@@ -286,16 +323,24 @@ Resolved resolve(const Binary& b, const Set& set)
             ranges.emplace_back(*file, end);
             break;
         }
-        case Kind::Name:
-            out.names[*file] = {e.seg, e.off, e.text};
-            ++out.name_count;
+        case Kind::Name: {
+            // One file cannot name an address twice (load_file
+            // rejects it), but the GUI merges a sidecar over
+            // --annot files and segment aliases reach here too:
+            // the later name wins, and says so
+            if (const auto it = out.names.find(*file);
+                it != out.names.end() && it->second.text != e.text)
+                out.warnings.push_back(std::format(
+                    "{}: name '{}' at {} overrides '{}' from {}", e.source, e.text,
+                    b.addr_str(e.seg, e.off), it->second.text, it->second.source));
+            out.names[*file] = {e.seg, e.off, e.text, e.source};
             break;
+        }
         case Kind::Comment: {
             auto [it, inserted] = out.comments.try_emplace(
-                *file, Resolved::Text{e.seg, e.off, e.text});
-            if (!inserted)
+                *file, Resolved::Text{e.seg, e.off, e.text, e.source});
+            if (!inserted && it->second.text != e.text)
                 it->second.text += " / " + e.text;
-            ++out.comment_count;
             break;
         }
         }
@@ -311,38 +356,118 @@ Resolved resolve(const Binary& b, const Set& set)
             out.data_ranges.push_back(range);
     }
 
+    // A user name used at two locations can only arrive through
+    // the GUI's sidecar/--annot merge (load_file rejects it in one
+    // set): warn here, apply() makes the later one unique
+    {
+        std::map<std::string, const Resolved::Text *> by_text;
+        for (const Resolved::Text& name : out.names | std::views::values) {
+            if (const auto [it, inserted] = by_text.emplace(name.text, &name);
+                !inserted)
+                out.warnings.push_back(std::format(
+                    "{}: duplicate name '{}' (already used at {} from {}), "
+                    "made unique with an address suffix",
+                    name.source, name.text,
+                    b.addr_str(it->second->seg, it->second->off),
+                    it->second->source));
+        }
+    }
+    out.name_count = out.names.size();
+    out.comment_count = out.comments.size();
+
     // User data wins over a user code seed on the same address
     std::erase_if(out.code, [&](const Resolved::Seed& seed) {
         if (!out.is_data(seed.file))
             return false;
         out.warnings.push_back(std::format(
-            "code annotation at {} conflicts with a data annotation, "
+            "{}: code annotation at {} conflicts with a data annotation, "
             "data wins",
-            b.addr_str(seed.seg, seed.off)));
+            seed.source, b.addr_str(seed.seg, seed.off)));
         return true;
     });
 
     return out;
 }
 
-void apply(const Binary& b, Analyzer::Result& r, const Resolved& resolved)
+std::vector<std::string> apply(const Binary& b, Analyzer::Result& r,
+                               const Resolved& resolved)
 {
-    // Names already printed for other locations: a user name that
-    // collides with one is made unique with an address suffix, the
-    // way duplicate library functions are. Duplicate user names
-    // were rejected when the file was loaded.
-    std::set<std::string> taken;
-    for (const auto& [at, label] : r.labels)
-        if (!resolved.names.contains(at) && !label.name.empty())
-            taken.insert(label.name);
-    for (const auto& [at, label] : r.data)
-        if (!resolved.names.contains(at) && !label.name.empty())
-            taken.insert(label.name);
+    std::vector<std::string> warnings;
 
+    // The instruction covering `at`, when `at` falls inside one
+    // rather than at its start: a name or comment there has no
+    // line to print on
+    const auto inside_code = [&](uint64_t at) -> const Analyzer::Insn * {
+        const auto it = r.code.upper_bound(at);
+        if (it == r.code.begin())
+            return nullptr;
+        const auto& [start, in] = *std::prev(it);
+        return at > start && at < start + in.size ? &in : nullptr;
+    };
+
+    // Names already printed for other locations, generated ones
+    // included (`sub_0x000120` in a .COM, `.start`): a user name
+    // colliding with one is made unique with an address suffix,
+    // the way duplicate library functions are. Every user name is
+    // reserved up front, so a suffix never steals the explicit
+    // name of another annotation.
+    std::set<std::string> taken;
+    for (const auto& [at, label] : r.labels) {
+        if (resolved.names.contains(at))
+            continue;
+        if (!label.name.empty()) {
+            taken.insert(label.name);
+            continue;
+        }
+        using enum Analyzer::Address_type;
+        const char *prefix = label.type == Start    ? nullptr
+                             : label.type == Call   ? "sub_"
+                             : label.type == Handler ? "handler_"
+                             : label.type == Jump || label.type == JmpX ? "loc_"
+                                                                        : "";
+        if (prefix == nullptr)
+            taken.insert(".start");
+        else if (prefix[0] != '\0')
+            taken.insert(prefix + b.addr_str(label.seg, label.off));
+    }
+    for (const auto& [at, label] : r.data) {
+        if (resolved.names.contains(at))
+            continue;
+        taken.insert(label.name.empty()
+                         ? (label.is_string ? "str_" : "data_") +
+                               b.addr_str(label.seg, label.off)
+                         : label.name);
+    }
+    for (const auto& [at, str] : r.strings)
+        if (!resolved.names.contains(at))
+            taken.insert("str_" + b.addr_str(str.seg, str.off));
+    std::set<std::string> user_texts;
+    for (const auto& [at, name] : resolved.names)
+        user_texts.insert(name.text);
+
+    std::set<std::string> used;
     for (const auto& [at, name] : resolved.names) {
+        if (const Analyzer::Insn *in = inside_code(at)) {
+            warnings.push_back(std::format(
+                "{}: name '{}' at {} is inside the instruction at {}, "
+                "not printed",
+                name.source, name.text, b.addr_str(name.seg, name.off),
+                b.addr_str(in->seg, in->off)));
+            if (r.annot_names > 0)
+                --r.annot_names;
+            continue;
+        }
+
         std::string unique = name.text;
-        if (taken.contains(unique))
+        if (taken.contains(unique) || used.contains(unique)) {
             unique = std::format("{}_{:04x}_{:04x}", name.text, name.seg, name.off);
+            for (int n = 2; taken.contains(unique) || used.contains(unique) ||
+                            user_texts.contains(unique);
+                 ++n)
+                unique = std::format("{}_{:04x}_{:04x}_{}", name.text, name.seg,
+                                     name.off, n);
+        }
+        used.insert(unique);
         taken.insert(unique);
 
         if (const auto it = r.labels.find(at);
@@ -378,10 +503,35 @@ void apply(const Binary& b, Analyzer::Result& r, const Resolved& resolved)
         }
     }
 
-    for (const auto& [at, comment] : resolved.comments)
+    for (const auto& [at, comment] : resolved.comments) {
+        if (const Analyzer::Insn *in = inside_code(at)) {
+            warnings.push_back(std::format(
+                "{}: comment at {} is inside the instruction at {}, "
+                "not printed",
+                comment.source, b.addr_str(comment.seg, comment.off),
+                b.addr_str(in->seg, in->off)));
+            if (r.annot_comments > 0)
+                --r.annot_comments;
+            continue;
+        }
         r.user_comments[at] = comment.text;
+    }
 
-    (void)b;
+    // A `code` seed that produced no code -- inside an instruction
+    // another path decoded, running into forced data, undecodable
+    // bytes -- must not pass as applied
+    for (const Resolved::Seed& seed : resolved.code)
+        if (!r.code.contains(seed.file)) {
+            warnings.push_back(std::format(
+                "{}: code annotation at {} produced no code (inside an "
+                "instruction, in forced data, or undecodable)",
+                seed.source, b.addr_str(seed.seg, seed.off)));
+            if (r.annot_code > 0)
+                --r.annot_code;
+        }
+
+    r.annot_warnings += warnings.size();
+    return warnings;
 }
 
 } // namespace Annot

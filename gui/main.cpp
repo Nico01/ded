@@ -142,6 +142,8 @@ int main(int argc, char *argv[])
         std::printf("named functions: %d\n", named);
         std::printf("graph blocks (main): %d\n", window.graph_blocks());
         std::printf("annotations: %zu\n", session.annotations().entries.size());
+        for (const QString& warning : session.annotation_warnings())
+            std::printf("annotation warning: %s\n", qPrintable(warning));
         for (const FunctionInfo& function : session.functions())
             if (function.user_code || function.renamed)
                 std::printf("user function: %s %s%s\n",

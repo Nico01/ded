@@ -86,6 +86,12 @@ public:
     // when present. GUI edits go to the sidecar, saved on change;
     // the caller reloads to re-analyse.
     [[nodiscard]] const Annot::Set& annotations() const { return annot_; }
+    // Annotations that were skipped, clipped, overridden or had
+    // no effect, as the CLI prints them: never silent in the GUI
+    [[nodiscard]] const std::vector<QString>& annotation_warnings() const
+    {
+        return annot_warnings_;
+    }
     [[nodiscard]] QString sidecar_path() const { return path_ + ".ded-annot"; }
     // Add/replace one annotation in the sidecar and save it.
     // A name entry replaces any name at that address (empty text
@@ -141,6 +147,7 @@ private:
     QString stats_;
     mutable std::map<QString, uint64_t> name_map_; // label/data name -> offset
     Annot::Set annot_;        // every annotation in effect
+    std::vector<QString> annot_warnings_; // skipped/ineffective annotations
     Annot::Set sidecar_;      // the sidecar file's entries (GUI edits)
     Annot::Set file_annot_;   // entries from --annot files
 };

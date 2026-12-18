@@ -886,8 +886,8 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
 
     const auto at = b.to_file(seg, static_cast<uint16_t>(table + idx.add));
 
-    if (!at || (annot && annot->is_data(*at)))
-        return 0; // a table the user marked as data seeds nothing
+    if (!at)
+        return 0;
 
     const uint64_t file = *at;
 
@@ -927,6 +927,11 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
 
         if (at + entry > b.fsize())
             break;
+
+        // An entry the user marked as data seeds nothing, even
+        // when the rest of the table is not marked
+        if (annot && annot->touches_data(at, entry))
+            continue;
 
         if (entry == 2) {
             target = Loc { in.seg, read16(b, at) };
@@ -1034,7 +1039,7 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
 
     const auto at = b.to_file(seg, static_cast<uint16_t>(off));
 
-    if (!at || *at + 4 > b.fsize() || (annot && annot->is_data(*at)))
+    if (!at || *at + 4 > b.fsize() || (annot && annot->touches_data(*at, 4)))
         return false; // a pointer the user marked as data seeds nothing
 
     const uint64_t file = *at;
@@ -1140,7 +1145,7 @@ bool follow_linear(const Binary& b, csh handle, Analyzer::Result& r, std::deque<
         const uint16_t slot_off = static_cast<uint16_t>(*table_base + m.disp + i * step);
         const auto slot = b.to_file(seg, slot_off);
         if (!slot || *slot + 2 > b.fsize() || *slot < b.image ||
-            (annot && annot->is_data(*slot)))
+            (annot && annot->touches_data(*slot, 2)))
             return false; // a table the user marked as data seeds nothing
         if (i == 0)
             first_slot = *slot;
@@ -1251,7 +1256,7 @@ bool follow_near(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Lo
         assumed = sr.assumed;
         const auto at = b.to_file(slot_seg, slot_off);
         if (!at || *at + 2 > b.fsize() || *at < b.image ||
-            (annot && annot->is_data(*at)))
+            (annot && annot->touches_data(*at, 2)))
             return false; // a slot the user marked as data seeds nothing
         slot_file = *at;
         target_off = read16(b, *at);
@@ -1976,7 +1981,8 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
     // A relocated word with a word before it is a far pointer in the data:
     // a function pointer table, a handler, a vtable. Follow it.
     for (uint64_t file : b.far_reloc) {
-        if (file < b.image + 2 || (annot && annot->is_data(file - 2)))
+        if (file < b.image + 2 ||
+            (annot && annot->touches_data(file - 2, 4)))
             continue; // a pointer the user marked as data seeds nothing
 
         const Loc target{read16(b, file), read16(b, file - 2)};

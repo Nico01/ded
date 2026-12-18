@@ -448,6 +448,11 @@ bool MainWindow::open_file(const QString& path, bool quiet)
     }
     options_ = session_.options(); // sig/proto may have forced recursive
     sync_controls();
+    if (!session_.annotation_warnings().empty())
+        statusBar()->showMessage(
+            QString("Annotation warning: %1")
+                .arg(session_.annotation_warnings().front()),
+            10000);
     current_path_ = path;
     setWindowTitle(QString("ded — %1").arg(path));
     refresh_panels();
@@ -487,6 +492,16 @@ void MainWindow::drop_invalid_databases()
         }
     }
     options_.proto_files = proto_files;
+    QStringList annot_files;
+    for (const QString& file : options_.annot_files) {
+        try {
+            Annot::Set set;
+            Annot::load_file(file.toStdString(), set);
+            annot_files << file;
+        } catch (const std::exception&) {
+        }
+    }
+    options_.annot_files = annot_files;
 }
 
 std::optional<uint64_t> MainWindow::resolve_label(const QString& name, int line) const

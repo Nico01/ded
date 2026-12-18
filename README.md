@@ -139,20 +139,33 @@ other function. `data` forces a byte range (length in bytes, default
 reachability, over entry/export/public/callback seeds and over a
 `code` annotation on the same address, a path running into the range
 stops there, an instruction that would run across its start is not
-decoded, and a jump table or pointer slot inside the range seeds
-nothing. Branches and seeds into forced data are counted in `-v`,
-not followed; code after the range that other paths reach is still
-analysed. `name` renames the label everywhere — definition,
-operands, cross-references, function list — and wins over FLIRT,
-inferred and compiler names (`main` included), with the library
-provenance kept in the comment; it is applied after recognition and
-prototype annotation, so a renamed `_printf` keeps its call-site
-annotation. Duplicate user names are rejected; a user name colliding
-with an existing label is made unique with an address suffix. A name
-at an address with no label creates one. `comment` prints above the
-address. Malformed lines are rejected with `file:line`; an address
-outside the image is a warning and that annotation is skipped, the
-rest still apply. Without `--annot`, output is unchanged.
+decoded, and a jump-table entry or pointer slot the range touches
+seeds nothing (the rest of the table still does). Branches and
+seeds into forced data are counted in `-v`, not followed; code
+after the range that other paths reach is still analysed. `name`
+renames the label everywhere — definition (a renamed string's
+definition line included), operands, cross-references, function
+list — and wins over FLIRT, inferred and compiler names (`main`
+included), with the library provenance kept in the comment; it is
+applied after recognition and prototype annotation, so a renamed
+`_printf` keeps its call-site annotation. Duplicate user names and
+two names for one address are rejected when loaded together;
+through segment aliases of one location, or a GUI sidecar over a
+`--annot` file, the later name wins with a warning. A user name colliding with an existing label — a library,
+export, public or generated name (`sub_...`, `.start`) — is made
+unique with an address suffix, never taking another user name. A
+name at an address with no label creates one, including inside a
+string, where its label line splits the string. `comment` prints
+above the address; comments at one address merge. Malformed lines
+are rejected with `file:line`; an address outside the image is a
+warning and that annotation is skipped, the rest still apply. A
+name or comment inside a decoded instruction, and a `code` seed
+that produces no code, are warnings too, and are not counted as
+applied in `-v`. Addresses name the image being analysed: with
+`-U`/`--no-unpack` or `-e` that is the file as given, not the
+decompressed, NE or OMF image annotations may have been written
+for, and ded warns about it. Without `--annot`, output is
+unchanged.
 
 In the GUI the same operations are on the listing and function list
 context menu, with shortcuts: F2 rename, C mark as code, D mark as
@@ -161,8 +174,15 @@ binary (`program.exe.ded-annot`, the format above) and loaded
 automatically when the file is opened again; the listing re-analyses
 after each change, keeping the reader's place. User-forced functions
 are marked `[user code]` in the function list, renamed ones are
-coloured. Marking code drops a data annotation at that address and
-vice versa; an empty rename or comment clears it.
+coloured. Marking code drops a sidecar data range covering that
+address and marking data drops sidecar code entries inside the
+range; an empty rename or comment clears it. An edit that cannot
+take effect against a `--annot` file (marking code where `--annot`
+forces data, clearing a `--annot` name or comment) is refused with
+the reason instead of being saved as a silent no-op, and annotation
+warnings — skipped, clipped, overridden or ineffective
+annotations — are shown in the banner and status bar, as the CLI
+prints them.
 
 ```
 Usage: ded <option> -f <file>

@@ -69,6 +69,11 @@ void disasm(const Options& o, const Binary& b)
         err(";Annotations: {} loaded from {}\n", annotations.entries.size(), files);
         for (const std::string& warning : resolved.warnings)
             err(";Annotation warning: {}\n", warning);
+        if (o.no_unpack || o.entry)
+            err(";Annotation warning: {} applies, so annotations address "
+                "the image as given, not a decompressed, NE or OMF image "
+                "they may have been written for\n",
+                o.no_unpack ? "-U/--no-unpack" : "-e");
         err("\n");
     }
 
@@ -84,6 +89,8 @@ void disasm(const Options& o, const Binary& b)
     }
 
     Analyzer::Result r = Analyzer::analyze(b, d, {}, &resolved);
+    if (!o.annot_files.empty() && (o.no_unpack || o.entry))
+        ++r.annot_warnings; // the -U/-e warning above
     if (!o.sig_files.empty() || !o.proto_files.empty()) {
         // Prototype annotation can find function-pointer arguments
         // (a qsort comparator, a signal handler) pointing at code
@@ -112,7 +119,8 @@ void disasm(const Options& o, const Binary& b)
 
     // User names/comments last: FLIRT and prototype annotation saw
     // the original names, the user rename then wins everywhere
-    Annot::apply(b, r, resolved);
+    for (const std::string& warning : Annot::apply(b, r, resolved))
+        err(";Annotation warning: {}\n", warning);
 
     if (o.syntax)
         d.set_syntax(str_to_opt(o.syntax_name));

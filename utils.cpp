@@ -77,6 +77,7 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
         switch (val.type) {
         case Start:
             err(";\t {}: Start function (entry point )\n", addr);
+            functions += val.visited; // forced data can block even the entry
             break;
         case Call:
             err(";\t {}: function                  \t(visited: {})\n", addr, val.visited);
@@ -103,7 +104,7 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
     }
 
     err("\n; Reached: {} function - {} branch address - {} conditional branch address\n",
-        functions + 1, branches, conditional);
+        functions, branches, conditional);
 
     size_t bytes = 0;
 

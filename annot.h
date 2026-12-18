@@ -24,7 +24,11 @@
 // FLIRT, inferred and compiler names (the library provenance stays
 // in the comment); `comment` prints above the address. Duplicate
 // user names are rejected; a user name colliding with an existing
-// non-user label is made unique with an address suffix. An address
+// label -- a library, export, public or generated name (`sub_...`,
+// `.start`) -- is made unique with an address suffix, without ever
+// taking another user name. Two names for one address are rejected
+// when loaded together; through segment aliases (or a GUI sidecar
+// over a --annot file) the later one wins with a warning. An address
 // outside the image is a warning, not an error: the annotation is
 // skipped and reported, the rest still applies.
 
@@ -86,11 +90,13 @@ struct Resolved {
         uint64_t file;
         uint16_t seg;
         uint16_t off;
+        std::string source; // "file:line", for warnings
     };
     struct Text {
         uint16_t seg;
         uint16_t off;
         std::string text;
+        std::string source; // "file:line", for warnings
     };
 
     std::vector<Seed> code; // user-forced function entries
@@ -114,13 +120,18 @@ struct Resolved {
 
 Resolved resolve(const Binary& b, const Set& set);
 
-// Apply names and comments to a finished analysis. Called after
+// Apply names and comments to a finished analysis, returning a
+// warning for every annotation that could not take effect (a name or
+// comment inside a decoded instruction, a `code` seed that produced
+// no code): those are not counted in the result's annotation
+// statistics either. Called after
 // FLIRT recognition and prototype annotation, so those still see the
 // original names (a renamed _printf keeps its call-site annotation,
 // a renamed main keeps its startup prototype); the user name then
 // wins everywhere it is printed. A name at an address with no label
 // creates one (a code label when an instruction starts there, a
 // data label otherwise).
-void apply(const Binary& b, Analyzer::Result& r, const Resolved& resolved);
+std::vector<std::string> apply(const Binary& b, Analyzer::Result& r,
+                               const Resolved& resolved);
 
 } // namespace Annot

@@ -121,6 +121,14 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
         if (!annot.empty())
             options.recursive = true;
         const Annot::Resolved resolved = Annot::resolve(*bin, annot);
+        std::vector<QString> annot_warnings;
+        for (const std::string& warning : resolved.warnings)
+            annot_warnings.push_back(qs(warning));
+        if (!annot.empty() && options.no_unpack)
+            annot_warnings.push_back(
+                "no-unpack is on, so annotations address the image as "
+                "given, not a decompressed, NE or OMF image they may "
+                "have been written for");
 
         if (options.recursive) {
             // The same pipeline as main.cpp's disasm(): analyse in
@@ -157,11 +165,16 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
                     result = Analyzer::analyze(*bin, *dis, seeds, &resolved);
                 }
             }
-            Annot::apply(*bin, *result, resolved);
+            for (const std::string& warning :
+                 Annot::apply(*bin, *result, resolved))
+                annot_warnings.push_back(qs(warning));
+            if (!annot.empty() && options.no_unpack)
+                ++result->annot_warnings; // the no-unpack warning above
             stats = capture([&] { print_stats(*bin, *result); });
         }
 
         annot_ = std::move(annot);
+        annot_warnings_ = std::move(annot_warnings);
         sidecar_ = std::move(sidecar);
         file_annot_ = std::move(file_annot);
         bin_ = std::move(bin);
@@ -209,9 +222,10 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
             instruction_count = result_->code.size();
             label_count = result_->labels.size();
             for (const auto& [off, label] : result_->labels)
-                if (label.visited && label.type == Analyzer::Address_type::Call)
-                    ++function_count;
-            ++function_count; // the entry point, as print_stats counts it
+                if (label.visited &&
+                    (label.type == Analyzer::Address_type::Call ||
+                     label.type == Analyzer::Address_type::Start))
+                    ++function_count; // entry included, unless data blocks it
             parts << QString("%1 functions · %2 instructions · %3 labels")
                          .arg(function_count)
                          .arg(instruction_count)
@@ -221,6 +235,9 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
                              .arg(result_->sig_recognised);
             if (!annot_.empty())
                 parts << QString("%1 user annotations").arg(annot_.entries.size());
+            if (!annot_warnings_.empty())
+                parts << QString("%1 annotation warnings")
+                             .arg(annot_warnings_.size());
         }
         banner_ = parts.join("  —  ");
 
@@ -360,10 +377,17 @@ QString Session::name_at(uint64_t file_off) const
 {
     if (!result_)
         return {};
-    if (const auto it = result_->labels.find(file_off); it != result_->labels.end())
-        return qs(label_name(*bin_, it->second));
-    if (const auto it = result_->data.find(file_off); it != result_->data.end())
-        return qs(data_label_name(*bin_, it->second));
+    const auto label = result_->labels.find(file_off);
+    const auto data = result_->data.find(file_off);
+    // A renamed data location (forced data over a function, a
+    // string) shows its user name, not the unvisited code label's
+    if (data != result_->data.end() && !data->second.user_name.empty() &&
+        (label == result_->labels.end() || !label->second.visited))
+        return qs(data->second.user_name);
+    if (label != result_->labels.end())
+        return qs(label_name(*bin_, label->second));
+    if (data != result_->data.end())
+        return qs(data_label_name(*bin_, data->second));
     return {};
 }
 
@@ -421,8 +445,10 @@ std::vector<std::pair<QString, uint64_t>> Session::label_definitions() const
         if (const auto str = result_->strings.find(off);
             str != result_->strings.end())
             out.emplace_back(
-                QString("str_%1").arg(qs(bin_->addr_str(str->second.seg,
-                                                        str->second.off))),
+                label.user_name.empty()
+                    ? QString("str_%1").arg(qs(bin_->addr_str(str->second.seg,
+                                                              str->second.off)))
+                    : qs(label.user_name),
                 off);
         else
             out.emplace_back(qs(data_label_name(*bin_, label)), off);
@@ -503,12 +529,38 @@ bool Session::add_annotation(Annot::Entry entry, QString& error)
         return false;
     }
     try {
-        Annot::Set next = sidecar_;
-        const auto same_addr = [&](const Annot::Entry& e) {
-            return e.seg == entry.seg && e.off == entry.off;
+        const auto entry_file = bin_->to_file(entry.seg, entry.off);
+        if (!entry_file || *entry_file < bin_->image)
+            throw std::runtime_error{
+                "address " + bin_->addr_str(entry.seg, entry.off) +
+                " is outside the image"};
+        // Addresses compare by location, not spelling: segment
+        // aliases (and the GUI's paragraph address for an MZ) name
+        // the same byte as the listing's segment:offset
+        const auto file_of = [&](const Annot::Entry& e) {
+            return bin_->to_file(e.seg, e.off);
         };
+        const auto same_addr = [&](const Annot::Entry& e) {
+            const auto at = file_of(e);
+            return at && *at == *entry_file;
+        };
+        // What the --annot files already force: a sidecar edit
+        // that cannot take effect against them is an error here,
+        // not a silent no-op saved to the sidecar
+        const Annot::Resolved file_resolved = Annot::resolve(*bin_, file_annot_);
+        const auto file_has = [&](Annot::Kind kind) {
+            return std::ranges::any_of(file_annot_.entries, [&](const Annot::Entry& e) {
+                return e.kind == kind && same_addr(e);
+            });
+        };
+
+        Annot::Set next = sidecar_;
         switch (entry.kind) {
         case Annot::Kind::Name:
+            if (entry.text.empty() && file_has(Annot::Kind::Name))
+                throw std::runtime_error{
+                    "the name at this address comes from a --annot file "
+                    "and cannot be cleared from the GUI"};
             std::erase_if(next.entries, [&](const Annot::Entry& e) {
                 return e.kind == Annot::Kind::Name && same_addr(e);
             });
@@ -529,20 +581,49 @@ bool Session::add_annotation(Annot::Entry entry, QString& error)
             }
             break;
         case Annot::Kind::Code:
+            if (file_resolved.is_data(*entry_file))
+                throw std::runtime_error{
+                    "this address is forced as data by a --annot file; "
+                    "marking it as code in the sidecar would have no "
+                    "effect"};
             std::erase_if(next.entries, [&](const Annot::Entry& e) {
-                return (e.kind == Annot::Kind::Data && same_addr(e)) ||
-                       (e.kind == Annot::Kind::Code && same_addr(e));
+                if (e.kind == Annot::Kind::Code)
+                    return same_addr(e);
+                if (e.kind != Annot::Kind::Data)
+                    return false;
+                // A data range covering the address, wherever it
+                // starts, would win over the code seed
+                const auto at = file_of(e);
+                return at && *entry_file >= *at &&
+                       *entry_file < *at + e.length;
             });
             next.entries.push_back(entry);
             break;
         case Annot::Kind::Data:
+            if (std::ranges::any_of(
+                    file_resolved.data_ranges, [&](const auto& range) {
+                        return range.first <= *entry_file &&
+                               *entry_file + entry.length <= range.second;
+                    }))
+                throw std::runtime_error{
+                    "these bytes are already forced as data by a "
+                    "--annot file"};
             std::erase_if(next.entries, [&](const Annot::Entry& e) {
-                return (e.kind == Annot::Kind::Code && same_addr(e)) ||
-                       (e.kind == Annot::Kind::Data && same_addr(e));
+                if (e.kind == Annot::Kind::Data)
+                    return same_addr(e);
+                if (e.kind != Annot::Kind::Code)
+                    return false;
+                const auto at = file_of(e);
+                return at && *at >= *entry_file &&
+                       *at < *entry_file + entry.length;
             });
             next.entries.push_back(entry);
             break;
         case Annot::Kind::Comment:
+            if (file_has(Annot::Kind::Comment))
+                throw std::runtime_error{
+                    "the comment at this address comes from a --annot "
+                    "file and cannot be replaced or cleared from the GUI"};
             std::erase_if(next.entries, [&](const Annot::Entry& e) {
                 return e.kind == Annot::Kind::Comment && same_addr(e);
             });

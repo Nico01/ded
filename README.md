@@ -91,9 +91,11 @@ opposed to the certain (a direct prototyped use), and conflicting
 evidence is reported as a conflict instead of picking a side.
 Callbacks take their parameter types from the function-pointer
 prototype (a `qsort` comparator is `int (const void *a, const void
-*b)`), and `main` from the startup. Aliasing through memory, indirect
-calls, register-parameter and Pascal-convention functions, and struct
-fields beyond a `struct *` note are out of reach. `-v` reports how
+*b)`), and `main` from the startup. Pascal-convention functions
+(`ret imm`, arguments pushed left to right) are recognised and their
+parameters read in logical order. Aliasing through memory, indirect
+calls, register-parameter functions, and struct fields beyond a
+`struct *` note are out of reach. `-v` reports how
 many variables were typed and how many user functions got a prototype.
 
 ```

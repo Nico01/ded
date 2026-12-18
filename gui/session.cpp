@@ -9,9 +9,8 @@
 #include <getopt.h>
 
 #include "../core.h"
-#include "../flirt.h"
 #include "../insnfmt.h"
-#include "../proto.h"
+#include "../pipeline.h"
 #include "../utils.h"
 
 namespace {
@@ -122,55 +121,52 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
             options.recursive = true;
         const Annot::Resolved resolved = Annot::resolve(*bin, annot);
         std::vector<QString> annot_warnings;
-        for (const std::string& warning : resolved.warnings)
-            annot_warnings.push_back(qs(warning));
-        if (!annot.empty() && options.no_unpack)
-            annot_warnings.push_back(
-                "no-unpack is on, so annotations address the image as "
-                "given, not a decompressed, NE or OMF image they may "
-                "have been written for");
 
         if (options.recursive) {
-            // The same pipeline as main.cpp's disasm(): analyse in
-            // Intel syntax, recognise library functions, annotate
-            // prototypes, seed function-pointer callbacks and analyse
-            // once more when annotation found new code.
-            Flirt::Database db;
+            // The shared pipeline (pipeline.h), as the CLI runs it:
+            // analyse in Intel syntax, recognise library functions,
+            // annotate prototypes, seed function-pointer callbacks
+            // and analyse once more when annotation found new code,
+            // user names/comments last. The GUI adapter differs
+            // where the front ends genuinely do: annotations are
+            // the merged --annot + sidecar set resolved above,
+            // warnings are collected for the banner instead of
+            // printed, statistics are captured for their panel, and
+            // the listing is printed (and re-printed on a syntax
+            // change) by print_listing() below, not by the run.
+            Pipeline::Config config;
             for (const QString& sig : options.sig_files)
-                Flirt::load_database(sig.toStdString(), db);
-            Proto::Table prototypes;
+                config.sig_files.push_back(sig.toStdString());
             for (const QString& proto : options.proto_files)
-                Proto::load_prototypes(proto.toStdString(), prototypes);
-
-            result = Analyzer::analyze(*bin, *dis, {}, &resolved);
-            if (!options.sig_files.empty() || !options.proto_files.empty()) {
-                std::vector<Binary::SeedEntry> seeds;
-                for (int pass = 0; pass < 2; ++pass) {
-                    if (!options.sig_files.empty())
-                        Flirt::recognise(*bin, *result, db);
-                    std::vector<Binary::SeedEntry> found =
-                        Proto::annotate(*bin, *dis, *result, prototypes);
-                    bool fresh = false;
-                    for (const Binary::SeedEntry& seed : found) {
-                        bool known = false;
-                        for (const Binary::SeedEntry& old : seeds)
-                            known = known || (old.seg == seed.seg && old.off == seed.off);
-                        if (!known) {
-                            seeds.push_back(seed);
-                            fresh = true;
-                        }
-                    }
-                    if (!fresh || pass == 1)
-                        break;
-                    result = Analyzer::analyze(*bin, *dis, seeds, &resolved);
-                }
-            }
-            for (const std::string& warning :
-                 Annot::apply(*bin, *result, resolved))
-                annot_warnings.push_back(qs(warning));
+                config.proto_files.push_back(proto.toStdString());
+            config.preloaded.emplace(annot, resolved);
             if (!annot.empty() && options.no_unpack)
-                ++result->annot_warnings; // the no-unpack warning above
-            stats = capture([&] { print_stats(*bin, *result); });
+                config.raw_image_warning =
+                    "no-unpack is on, so annotations address the image "
+                    "as given, not a decompressed, NE or OMF image "
+                    "they may have been written for";
+            config.on_annotations =
+                [&annot_warnings](
+                    const Annot::Set&, const Annot::Resolved& resolved_annot,
+                    const std::optional<std::string>& raw_image_warning) {
+                    for (const std::string& warning : resolved_annot.warnings)
+                        annot_warnings.push_back(qs(warning));
+                    if (raw_image_warning)
+                        annot_warnings.push_back(qs(*raw_image_warning));
+                };
+            config.on_annotation_warning =
+                [&annot_warnings](const std::string& warning) {
+                    annot_warnings.push_back(qs(warning));
+                };
+            if (config.raw_image_warning)
+                config.after_annotations_applied =
+                    [](Analyzer::Result& r) {
+                        ++r.annot_warnings; // the no-unpack warning above
+                    };
+            config.report_stats = [&stats, &bin](const Analyzer::Result& r) {
+                stats = capture([&] { print_stats(*bin, r); });
+            };
+            result = Pipeline::run(*bin, *dis, config);
         }
 
         annot_ = std::move(annot);

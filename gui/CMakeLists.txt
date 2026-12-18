@@ -37,6 +37,7 @@ add_executable(ded-gui
     ../ne.cpp
     ../omf.cpp
     ../options.cpp
+    ../pipeline.cpp
     ../proto.cpp
     ../unpack.cpp
     ../utils.cpp

@@ -7,14 +7,11 @@
 #include <string_view>
 #include <utility>
 
-#include "analyzer.h"
-#include "annot.h"
 #include "binary.h"
 #include "core.h"
 #include "disassembler.h"
-#include "flirt.h"
 #include "options.h"
-#include "proto.h"
+#include "pipeline.h"
 #include "utils.h"
 
 namespace {
@@ -34,6 +31,10 @@ cs_opt_value str_to_opt(std::string_view s)
     return CS_OPT_SYNTAX_INTEL;
 }
 
+// The CLI adapter over Pipeline::run: database load reports and
+// annotation warnings to stderr as they happen, the listing in the
+// requested syntax, statistics when verbose. The pipeline itself
+// (pipeline.h) is shared with the GUI.
 void disasm(const Options& o, const Binary& b)
 {
     const Disasm::Disassembler d;
@@ -45,90 +46,63 @@ void disasm(const Options& o, const Binary& b)
         return;
     }
 
-    // Analyse in Intel syntax whatever the listing syntax: Capstone's
-    // AT&T mode reverses the operands in the detail too, which the
-    // analysis does not expect. Syntax is a printing choice.
-    Flirt::Database db;
-    for (const std::string& path : o.sig_files)
-        Flirt::load_database(path, db);
-    if (!o.sig_files.empty()) {
+    Pipeline::Config config;
+    config.sig_files = o.sig_files;
+    config.proto_files = o.proto_files;
+    config.annot_files = o.annot_files;
+    if (!o.annot_files.empty() && (o.no_unpack || o.entry))
+        config.raw_image_warning =
+            std::string{o.no_unpack ? "-U/--no-unpack" : "-e"} +
+            " applies, so annotations address the image as given, not "
+            "a decompressed, NE or OMF image they may have been "
+            "written for";
+    config.print_listing = true;
+    if (o.syntax)
+        config.listing_syntax = str_to_opt(o.syntax_name);
+    config.att_syntax = o.syntax && o.syntax_name == "att";
+
+    config.on_signatures = [](const Flirt::Database& db) {
         std::string files;
         for (const std::string& path : db.files)
             files += (files.empty() ? "" : ", ") + path;
         err(";Signatures: {} loaded from {}\n\n", db.signatures.size(), files);
-    }
-
-    Annot::Set annotations;
-    for (const std::string& path : o.annot_files)
-        Annot::load_file(path, annotations);
-    const Annot::Resolved resolved = Annot::resolve(b, annotations);
-    if (!o.annot_files.empty()) {
-        std::string files;
-        for (const std::string& path : annotations.files)
-            files += (files.empty() ? "" : ", ") + path;
-        err(";Annotations: {} loaded from {}\n", annotations.entries.size(), files);
-        for (const std::string& warning : resolved.warnings)
-            err(";Annotation warning: {}\n", warning);
-        if (o.no_unpack || o.entry)
-            err(";Annotation warning: {} applies, so annotations address "
-                "the image as given, not a decompressed, NE or OMF image "
-                "they may have been written for\n",
-                o.no_unpack ? "-U/--no-unpack" : "-e");
-        err("\n");
-    }
-
-    Proto::Table prototypes;
-    for (const std::string& path : o.proto_files)
-        Proto::load_prototypes(path, prototypes);
-    if (!o.proto_files.empty()) {
+    };
+    config.on_annotations =
+        [&o](const Annot::Set& annotations, const Annot::Resolved& resolved,
+             const std::optional<std::string>& raw_image_warning) {
+            if (o.annot_files.empty())
+                return;
+            std::string files;
+            for (const std::string& path : annotations.files)
+                files += (files.empty() ? "" : ", ") + path;
+            err(";Annotations: {} loaded from {}\n", annotations.entries.size(),
+                files);
+            for (const std::string& warning : resolved.warnings)
+                err(";Annotation warning: {}\n", warning);
+            if (raw_image_warning)
+                err(";Annotation warning: {}\n", *raw_image_warning);
+            err("\n");
+        };
+    config.on_prototypes = [](const Proto::Table& prototypes) {
         std::string files;
         for (const std::string& path : prototypes.files)
             files += (files.empty() ? "" : ", ") + path;
         err(";Prototypes: {} known, extra loaded from {}\n\n",
             prototypes.known(), files);
-    }
-
-    Analyzer::Result r = Analyzer::analyze(b, d, {}, &resolved);
-    if (!o.annot_files.empty() && (o.no_unpack || o.entry))
-        ++r.annot_warnings; // the -U/-e warning above
-    if (!o.sig_files.empty() || !o.proto_files.empty()) {
-        // Prototype annotation can find function-pointer arguments
-        // (a qsort comparator, a signal handler) pointing at code
-        // nothing else reaches: seed those and analyse once more, so
-        // the callback is disassembled and labelled too
-        std::vector<Binary::SeedEntry> seeds;
-        for (int pass = 0; pass < 2; ++pass) {
-            if (!o.sig_files.empty())
-                Flirt::recognise(b, r, db);
-            std::vector<Binary::SeedEntry> found = Proto::annotate(b, d, r, prototypes);
-            bool fresh = false;
-            for (const Binary::SeedEntry& seed : found) {
-                bool known = false;
-                for (const Binary::SeedEntry& old : seeds)
-                    known = known || (old.seg == seed.seg && old.off == seed.off);
-                if (!known) {
-                    seeds.push_back(seed);
-                    fresh = true;
-                }
-            }
-            if (!fresh || pass == 1)
-                break;
-            r = Analyzer::analyze(b, d, seeds, &resolved);
-        }
-    }
-
-    // User names/comments last: FLIRT and prototype annotation saw
-    // the original names, the user rename then wins everywhere
-    for (const std::string& warning : Annot::apply(b, r, resolved))
+    };
+    if (config.raw_image_warning)
+        config.after_first_analyze = [](Analyzer::Result& r) {
+            ++r.annot_warnings; // the -U/-e warning above
+        };
+    config.on_annotation_warning = [](const std::string& warning) {
         err(";Annotation warning: {}\n", warning);
-
-    if (o.syntax)
-        d.set_syntax(str_to_opt(o.syntax_name));
-
-    rt_print(b, d, r, o.syntax && o.syntax_name == "att");
-
+    };
     if (o.verbose)
-        print_stats(b, r);
+        config.report_stats = [&b](const Analyzer::Result& r) {
+            print_stats(b, r);
+        };
+
+    Pipeline::run(b, d, config);
 }
 
 } // namespace

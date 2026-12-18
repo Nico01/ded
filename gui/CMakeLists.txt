@@ -27,6 +27,7 @@ add_executable(ded-gui
     widgets.cpp
     # The CLI core, minus main.cpp and siggen.cpp
     ../analyzer.cpp
+    ../annot.cpp
     ../binary.cpp
     ../compiler.cpp
     ../core.cpp

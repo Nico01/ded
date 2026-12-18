@@ -14,6 +14,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
@@ -381,6 +382,36 @@ void MainWindow::build_ui()
             });
     connect(listing_, &QPlainTextEdit::cursorPositionChanged, this,
             &MainWindow::on_cursor_moved);
+
+    // User annotations: context menu and shortcuts on the listing
+    // and the function list (Ghidra-style rename / mark code/data).
+    // Plain C/D are widget shortcuts, so typing in the search and
+    // find boxes is unaffected.
+    const auto annot_menu = [this](QWidget *widget, const QPoint& pos) {
+        if (!session_.loaded() || !current_offset())
+            return;
+        QMenu menu(this);
+        menu.addAction("Rename…\tF2", this, &MainWindow::annot_rename);
+        menu.addAction("Mark as code\tC", this, &MainWindow::annot_mark_code);
+        menu.addAction("Mark as data…\tD", this, &MainWindow::annot_mark_data);
+        menu.addAction("Add comment…\t;", this, &MainWindow::annot_comment);
+        menu.exec(widget->mapToGlobal(pos));
+    };
+    for (QWidget *widget : {static_cast<QWidget *>(listing_),
+                            static_cast<QWidget *>(functions_)}) {
+        widget->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(widget, &QWidget::customContextMenuRequested, this,
+                [annot_menu, widget](const QPoint& pos) { annot_menu(widget, pos); });
+        const auto shortcut = [this, widget](Qt::Key key, auto slot) {
+            auto *sc = new QShortcut(QKeySequence(key), widget);
+            sc->setContext(Qt::WidgetShortcut);
+            connect(sc, &QShortcut::activated, this, slot);
+        };
+        shortcut(Qt::Key_F2, &MainWindow::annot_rename);
+        shortcut(Qt::Key_C, &MainWindow::annot_mark_code);
+        shortcut(Qt::Key_D, &MainWindow::annot_mark_data);
+        shortcut(Qt::Key_Semicolon, &MainWindow::annot_comment);
+    }
     connect(graph_, &CfgView::blockActivated, this, [this](uint64_t off) {
         centre_->setCurrentWidget(listing_);
         navigate_to_offset(off);
@@ -489,6 +520,179 @@ std::optional<uint64_t> MainWindow::resolve_label(const QString& name, int line)
 
 void MainWindow::set_sig_files(const QStringList& files) { options_.sig_files = files; }
 void MainWindow::set_proto_files(const QStringList& files) { options_.proto_files = files; }
+void MainWindow::set_annot_files(const QStringList& files)
+{
+    options_.annot_files = files;
+}
+
+std::optional<uint64_t> MainWindow::current_offset() const
+{
+    if (!session_.loaded())
+        return std::nullopt;
+    // The function list selection wins when it has focus; otherwise
+    // the listing cursor line.
+    if (functions_->hasFocus())
+        if (QListWidgetItem *item = functions_->currentItem();
+            item && item->data(Qt::UserRole).isValid())
+            return item->data(Qt::UserRole).toULongLong();
+    const int line = listing_->textCursor().blockNumber();
+    if (line >= 0 && line < static_cast<int>(line_offset_.size()) &&
+        line_offset_[line] != no_offset)
+        return line_offset_[line];
+    if (QListWidgetItem *item = functions_->currentItem();
+        item && item->data(Qt::UserRole).isValid())
+        return item->data(Qt::UserRole).toULongLong();
+    return std::nullopt;
+}
+
+bool MainWindow::annot_apply(Annot::Entry entry)
+{
+    QString error;
+    if (!session_.add_annotation(std::move(entry), error)) {
+        QMessageBox::warning(this, "User annotation", error);
+        return false;
+    }
+    reload(); // re-analyse with the sidecar, keeping the reader's place
+    return true;
+}
+
+void MainWindow::annot_rename()
+{
+    const auto off = current_offset();
+    if (!off)
+        return;
+    const QString address = session_.address_text(*off);
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        this, "Rename", QString("Name for %1 (empty clears the rename):").arg(address),
+        QLineEdit::Normal, session_.name_at(*off), &ok);
+    if (!ok)
+        return;
+    try {
+        Annot::Entry entry = Annot::parse_entry(
+            Annot::Kind::Name, address.toStdString(),
+            name.trimmed().isEmpty() ? std::string{"placeholder"}
+                                     : name.trimmed().toStdString(),
+            1, "rename");
+        if (name.trimmed().isEmpty())
+            entry.text.clear(); // clear the rename at this address
+        annot_apply(std::move(entry));
+    } catch (const std::exception& e) {
+        QMessageBox::warning(this, "Rename", e.what());
+    }
+}
+
+void MainWindow::annot_mark_code()
+{
+    const auto off = current_offset();
+    if (!off)
+        return;
+    try {
+        annot_apply(Annot::parse_entry(Annot::Kind::Code,
+                                       session_.address_text(*off).toStdString(),
+                                       {}, 1, "mark code"));
+    } catch (const std::exception& e) {
+        QMessageBox::warning(this, "Mark as code", e.what());
+    }
+}
+
+void MainWindow::annot_mark_data()
+{
+    const auto off = current_offset();
+    if (!off)
+        return;
+    // Default length: the whole function when on one, else the
+    // instruction, else a hex row
+    uint32_t length = 16;
+    if (const Analyzer::Result *result = session_.result()) {
+        if (const auto function = function_at(*off);
+            function && *function == *off)
+            length = static_cast<uint32_t>(function_end(*off) - *off);
+        else if (const auto it = result->code.find(*off); it != result->code.end())
+            length = it->second.size;
+    }
+    bool ok = false;
+    const int wanted = QInputDialog::getInt(
+        this, "Mark as data",
+        QString("Bytes at %1 to force as data:").arg(session_.address_text(*off)),
+        static_cast<int>(length), 1, 1 << 24, 1, &ok);
+    if (!ok)
+        return;
+    try {
+        annot_apply(Annot::parse_entry(Annot::Kind::Data,
+                                       session_.address_text(*off).toStdString(),
+                                       {}, static_cast<uint32_t>(wanted),
+                                       "mark data"));
+    } catch (const std::exception& e) {
+        QMessageBox::warning(this, "Mark as data", e.what());
+    }
+}
+
+void MainWindow::annot_comment()
+{
+    const auto off = current_offset();
+    if (!off)
+        return;
+    bool ok = false;
+    const QString text = QInputDialog::getText(
+        this, "Comment",
+        QString("Comment at %1 (empty clears it):").arg(session_.address_text(*off)),
+        QLineEdit::Normal, QString(), &ok);
+    if (!ok)
+        return;
+    try {
+        Annot::Entry entry = Annot::parse_entry(
+            Annot::Kind::Comment, session_.address_text(*off).toStdString(),
+            text.trimmed().isEmpty() ? std::string{"placeholder"}
+                                     : text.trimmed().toStdString(),
+            1, "comment");
+        if (text.trimmed().isEmpty())
+            entry.text.clear();
+        annot_apply(std::move(entry));
+    } catch (const std::exception& e) {
+        QMessageBox::warning(this, "Comment", e.what());
+    }
+}
+
+bool MainWindow::apply_annot_op(const QString& op, QString& error)
+{
+    // "rename <address> <name>" / "code <address>" /
+    // "data <address> [length]" / "comment <address> <text>"
+    const QStringList parts = op.split(' ', Qt::SkipEmptyParts);
+    if (parts.size() < 2) {
+        error = "bad annotation operation: " + op;
+        return false;
+    }
+    try {
+        Annot::Entry entry;
+        if (parts[0] == "rename" && parts.size() == 3)
+            entry = Annot::parse_entry(Annot::Kind::Name,
+                                       parts[1].toStdString(),
+                                       parts[2].toStdString(), 1, "annot-op");
+        else if (parts[0] == "code" && parts.size() == 2)
+            entry = Annot::parse_entry(Annot::Kind::Code,
+                                       parts[1].toStdString(), {}, 1, "annot-op");
+        else if (parts[0] == "data" && (parts.size() == 2 || parts.size() == 3))
+            entry = Annot::parse_entry(
+                Annot::Kind::Data, parts[1].toStdString(), {},
+                parts.size() == 3 ? parts[2].toUInt() : 1, "annot-op");
+        else if (parts[0] == "comment" && parts.size() >= 3)
+            entry = Annot::parse_entry(
+                Annot::Kind::Comment, parts[1].toStdString(),
+                op.section(' ', 2).toStdString(), 1, "annot-op");
+        else {
+            error = "bad annotation operation: " + op;
+            return false;
+        }
+        if (!session_.add_annotation(std::move(entry), error))
+            return false;
+        reload();
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
 
 void MainWindow::reload()
 {
@@ -518,7 +722,17 @@ void MainWindow::go_to_main()
 {
     if (const auto off = session_.offset_of_name("main"))
         navigate_to_offset(*off);
-    else if (session_.loaded())
+    else if (!session_.main_address.isEmpty())
+        // main renamed by a user annotation: go by address
+        if (const auto match = seg_off_pattern().match(session_.main_address);
+            match.hasMatch())
+            if (const auto off = session_.binary().to_file(
+                    match.captured(1).toUShort(nullptr, 16),
+                    match.captured(2).toUShort(nullptr, 16))) {
+                navigate_to_offset(*off);
+                return;
+            }
+    if (session_.loaded())
         navigate_to_offset(session_.binary().entry);
 }
 
@@ -553,12 +767,17 @@ void MainWindow::refresh_panels()
     functions_->clear();
     for (const FunctionInfo& function : function_list_) {
         auto *item = new QListWidgetItem(
-            QString("%1  %2").arg(function.address, function.name), functions_);
+            QString("%1  %2%3")
+                .arg(function.address, function.name,
+                     function.user_code ? "  [user code]" : ""),
+            functions_);
         item->setData(Qt::UserRole, QVariant::fromValue<qulonglong>(function.file_off));
         if (!function.detail.isEmpty())
             item->setToolTip(function.detail);
         if (function.library)
             item->setForeground(QColor(0xc3, 0xe8, 0x8d));
+        if (function.user_code || function.renamed)
+            item->setForeground(QColor(0xff, 0xcb, 0x6b));
     }
     function_search_->clear();
 

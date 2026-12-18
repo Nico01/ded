@@ -117,6 +117,53 @@ calls, register-parameter functions, and struct fields beyond a
 `struct *` note are out of reach. `-v` reports how
 many variables were typed and how many user functions got a prototype.
 
+User annotations mark data as code, code as data, rename labels and
+attach comments, Ghidra-style. They load with `--annot FILE`
+(repeatable, implies `-r`), one per line, tab-separated like the
+signature and prototype formats, addresses as ded prints them
+(`0000:0295`; for NE/OMF the segment is the segment number; a plain
+`0x295` is a .COM offset):
+
+```
+code	0000:0f05
+data	0000:1000	64
+name	0000:0295	my_main
+comment	0000:0295	installer entry logic
+```
+
+`code` seeds the traversal at the address as a function entry,
+marked `user annotation` in its cross-references; FLIRT recognition,
+prototype annotation and type inference then apply to it like any
+other function. `data` forces a byte range (length in bytes, default
+1) to print as data even when reached: user data wins over
+reachability, over entry/export/public/callback seeds and over a
+`code` annotation on the same address, a path running into the range
+stops there, an instruction that would run across its start is not
+decoded, and a jump table or pointer slot inside the range seeds
+nothing. Branches and seeds into forced data are counted in `-v`,
+not followed; code after the range that other paths reach is still
+analysed. `name` renames the label everywhere — definition,
+operands, cross-references, function list — and wins over FLIRT,
+inferred and compiler names (`main` included), with the library
+provenance kept in the comment; it is applied after recognition and
+prototype annotation, so a renamed `_printf` keeps its call-site
+annotation. Duplicate user names are rejected; a user name colliding
+with an existing label is made unique with an address suffix. A name
+at an address with no label creates one. `comment` prints above the
+address. Malformed lines are rejected with `file:line`; an address
+outside the image is a warning and that annotation is skipped, the
+rest still apply. Without `--annot`, output is unchanged.
+
+In the GUI the same operations are on the listing and function list
+context menu, with shortcuts: F2 rename, C mark as code, D mark as
+data, `;` comment. Edits are saved to a sidecar file next to the
+binary (`program.exe.ded-annot`, the format above) and loaded
+automatically when the file is opened again; the listing re-analyses
+after each change, keeping the reader's place. User-forced functions
+are marked `[user code]` in the function list, renamed ones are
+coloured. Marking code drops a data annotation at that address and
+vice versa; an empty rename or comment clears it.
+
 ```
 Usage: ded <option> -f <file>
 Options:
@@ -132,6 +179,9 @@ Options:
           library function signature database (repeatable, implies -r)
     --proto FILE
           extra function prototypes (repeatable, implies -r)
+    --annot FILE
+          user annotations (repeatable, implies -r): code/data/name/
+          comment, one per line, tab-separated
     -U, --no-unpack
           do not decompress LZEXE/PKLITE/EXEPACK-packed executables, and
           analyse the DOS stub of an NE (16-bit Windows/OS/2) file,
@@ -156,7 +206,9 @@ a searchable function list, a syntax-highlighted listing with
 clickable labels and back/forward history, a per-function
 control-flow graph tab, cross-reference and string panels, a
 synchronised hex dump, header/statistics, signature (`--sig`) and
-prototype (`--proto`) loading with re-analysis, and listing export.
+prototype (`--proto`) loading with re-analysis, user annotations
+(rename, mark code/data, comment; F2/C/D/`;`, saved to a
+`<file>.ded-annot` sidecar), and listing export.
 The command line tool neither needs Qt nor CMake.
 
 ```

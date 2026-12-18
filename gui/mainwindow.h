@@ -33,6 +33,12 @@ public:
     bool open_file(const QString& path, bool quiet = false);
     void set_sig_files(const QStringList& files);
     void set_proto_files(const QStringList& files);
+    void set_annot_files(const QStringList& files);
+    // Apply one annotation operation, as the context menu does:
+    // "rename <address> <name>", "code <address>",
+    // "data <address> [length]", "comment <address> <text>".
+    // Saves the sidecar and re-analyses. Test hook and menu share it.
+    bool apply_annot_op(const QString& op, QString& error);
     void go_to_main();
     void show_graph(); // switch to the Graph tab (screenshot hook)
     [[nodiscard]] int graph_blocks();
@@ -64,6 +70,13 @@ private:
     void go_back();
     void go_forward();
     void on_cursor_moved();
+    // User annotations (rename / mark code / mark data / comment)
+    [[nodiscard]] std::optional<uint64_t> current_offset() const;
+    void annot_rename();
+    void annot_mark_code();
+    void annot_mark_data();
+    void annot_comment();
+    bool annot_apply(Annot::Entry entry); // save sidecar + reload
     void update_xrefs(uint64_t file_off);
     void update_graph(uint64_t file_off);
     [[nodiscard]] uint64_t function_end(uint64_t function_off) const;

@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "analyzer.h"
+#include "annot.h"
 #include "binary.h"
 #include "core.h"
 #include "disassembler.h"
@@ -57,6 +58,20 @@ void disasm(const Options& o, const Binary& b)
         err(";Signatures: {} loaded from {}\n\n", db.signatures.size(), files);
     }
 
+    Annot::Set annotations;
+    for (const std::string& path : o.annot_files)
+        Annot::load_file(path, annotations);
+    const Annot::Resolved resolved = Annot::resolve(b, annotations);
+    if (!o.annot_files.empty()) {
+        std::string files;
+        for (const std::string& path : annotations.files)
+            files += (files.empty() ? "" : ", ") + path;
+        err(";Annotations: {} loaded from {}\n", annotations.entries.size(), files);
+        for (const std::string& warning : resolved.warnings)
+            err(";Annotation warning: {}\n", warning);
+        err("\n");
+    }
+
     Proto::Table prototypes;
     for (const std::string& path : o.proto_files)
         Proto::load_prototypes(path, prototypes);
@@ -68,7 +83,7 @@ void disasm(const Options& o, const Binary& b)
             prototypes.known(), files);
     }
 
-    Analyzer::Result r = Analyzer::analyze(b, d);
+    Analyzer::Result r = Analyzer::analyze(b, d, {}, &resolved);
     if (!o.sig_files.empty() || !o.proto_files.empty()) {
         // Prototype annotation can find function-pointer arguments
         // (a qsort comparator, a signal handler) pointing at code
@@ -91,9 +106,13 @@ void disasm(const Options& o, const Binary& b)
             }
             if (!fresh || pass == 1)
                 break;
-            r = Analyzer::analyze(b, d, seeds);
+            r = Analyzer::analyze(b, d, seeds, &resolved);
         }
     }
+
+    // User names/comments last: FLIRT and prototype annotation saw
+    // the original names, the user rename then wins everywhere
+    Annot::apply(b, r, resolved);
 
     if (o.syntax)
         d.set_syntax(str_to_opt(o.syntax_name));

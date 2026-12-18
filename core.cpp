@@ -121,6 +121,14 @@ void dump_hex(const Binary& b, const std::set<uint16_t>& segs, uint64_t from, ui
     }
 }
 
+bool in_forced_data(const Analyzer::Result& r, uint64_t at)
+{
+    for (const auto& [begin, end] : r.forced_data)
+        if (at >= begin && at < end)
+            return true;
+    return false;
+}
+
 // Print a gap between instructions as data: recognised strings as text,
 // referenced locations with their label and cross-references, the rest as
 // hex. A string's label line is its text line, with the xrefs appended.
@@ -129,9 +137,25 @@ void dump_data(const Binary& b, const Analyzer::Result& r, uint64_t from, uint64
     bool header = true; // "; Data:" once per hex run, not once per label
 
     while (from < to) {
+        // A user comment, and the start of a forced-data range, get
+        // their own line where they fall in the gap
+        if (const auto cit = r.user_comments.find(from);
+            cit != r.user_comments.end()) {
+            out("\n; user comment: {}\n", cit->second);
+            header = true;
+        }
+        for (const auto& [begin, end] : r.forced_data)
+            if (begin == from) {
+                out("\n; user annotation: data ({} bytes)\n", end - begin);
+                header = true;
+            }
+
         const auto sit = r.strings.lower_bound(from);
         const auto dit = r.data.lower_bound(from);
-        const bool have_string = sit != r.strings.end() && sit->first < to;
+        // A string inside forced data prints as the hex it was
+        // marked as, not as text
+        const bool have_string = sit != r.strings.end() && sit->first < to &&
+                                 !in_forced_data(r, sit->first);
         const bool have_label = dit != r.data.end() && dit->first < to;
 
         uint64_t next = to;
@@ -139,6 +163,12 @@ void dump_data(const Binary& b, const Analyzer::Result& r, uint64_t from, uint64
             next = std::min(next, sit->first);
         if (have_label)
             next = std::min(next, dit->first);
+        if (const auto cit = r.user_comments.upper_bound(from);
+            cit != r.user_comments.end() && cit->first < to)
+            next = std::min(next, cit->first);
+        for (const auto& [begin, end] : r.forced_data)
+            if (begin > from && begin < to)
+                next = std::min(next, begin);
 
         if (next > from) {
             dump_hex(b, r.segs, from, next, header);
@@ -147,8 +177,19 @@ void dump_data(const Binary& b, const Analyzer::Result& r, uint64_t from, uint64
             continue;
         }
 
+        // Next user comment / forced-data start inside this gap:
+        // hex and string runs stop there so their line prints
+        uint64_t boundary = to;
+        if (const auto cit = r.user_comments.upper_bound(from);
+            cit != r.user_comments.end())
+            boundary = std::min(boundary, cit->first);
+        for (const auto& [begin, end] : r.forced_data)
+            if (begin > from)
+                boundary = std::min(boundary, begin);
+
         if (have_string && sit->first == from) {
-            const uint64_t end = std::min(to, sit->first + sit->second.len);
+            const uint64_t end =
+                std::min({to, boundary, sit->first + sit->second.len});
             print_string(b, r, sit->first, sit->second, end);
             header = true;
             from = end;
@@ -162,7 +203,7 @@ void dump_data(const Binary& b, const Analyzer::Result& r, uint64_t from, uint64
             end = std::min(end, s->first);
         if (const auto l = r.data.upper_bound(from); l != r.data.end())
             end = std::min(end, l->first);
-        end = std::min(end, to);
+        end = std::min({end, to, boundary});
         dump_hex(b, r.segs, from, end, header);
         header = false;
         from = end;
@@ -305,6 +346,10 @@ void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Re
     for (const auto& [address, in] : r.code) {
         if (address > pos)
             dump_data(b, r, pos, address);
+
+        if (const auto cit = r.user_comments.find(address);
+            cit != r.user_comments.end())
+            out("\n; user comment: {}\n", cit->second);
 
         if (const auto label = r.labels.find(address); label != r.labels.end())
             print_label(b, label->second);

@@ -19,6 +19,7 @@
 #include <QStringList>
 
 #include "../analyzer.h"
+#include "../annot.h"
 #include "../binary.h"
 #include "../disassembler.h"
 
@@ -28,6 +29,7 @@ struct GuiOptions {
     QString syntax = "intel"; // intel, masm or att
     QStringList sig_files;
     QStringList proto_files;
+    QStringList annot_files; // --annot user annotation files
 };
 
 struct FunctionInfo {
@@ -36,6 +38,8 @@ struct FunctionInfo {
     uint64_t file_off = 0;
     QString detail; // library origin / inferred prototype, for the tooltip
     bool library = false;
+    bool user_code = false; // seeded by a `code` user annotation
+    bool renamed = false;   // named by a user annotation
 };
 
 struct StringInfo {
@@ -76,6 +80,21 @@ public:
     [[nodiscard]] const QString& header() const { return header_; }
     [[nodiscard]] const QString& stats() const { return stats_; }
     [[nodiscard]] const GuiOptions& options() const { return options_; }
+
+    // User annotations: files from --annot plus the sidecar
+    // "<file>.ded-annot" next to the binary, loaded automatically
+    // when present. GUI edits go to the sidecar, saved on change;
+    // the caller reloads to re-analyse.
+    [[nodiscard]] const Annot::Set& annotations() const { return annot_; }
+    [[nodiscard]] QString sidecar_path() const { return path_ + ".ded-annot"; }
+    // Add/replace one annotation in the sidecar and save it.
+    // A name entry replaces any name at that address (empty text
+    // clears it); `code` drops data ranges covering the address and
+    // `data` drops a code entry at it, so the two never fight.
+    bool add_annotation(Annot::Entry entry, QString& error);
+    // segment:offset (or plain 0x offset for a .COM) naming a file
+    // offset, as an annotation address is written
+    [[nodiscard]] QString address_text(uint64_t file_off) const;
 
     [[nodiscard]] std::vector<FunctionInfo> functions() const;
     [[nodiscard]] std::vector<StringInfo> strings() const;
@@ -121,4 +140,7 @@ private:
     QString header_;
     QString stats_;
     mutable std::map<QString, uint64_t> name_map_; // label/data name -> offset
+    Annot::Set annot_;        // every annotation in effect
+    Annot::Set sidecar_;      // the sidecar file's entries (GUI edits)
+    Annot::Set file_annot_;   // entries from --annot files
 };

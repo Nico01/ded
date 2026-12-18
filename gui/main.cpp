@@ -1,7 +1,8 @@
 // ded-gui: Qt Widgets front end for the ded DOS disassembler.
 // The analysis is the CLI's core, in-process (see session.cpp).
 //
-// Usage: ded-gui [--sig FILE]... [--proto FILE]... [executable]
+// Usage: ded-gui [--sig FILE]... [--proto FILE]... [--annot FILE]...
+//                [executable]
 //        ded-gui --screenshot OUT.png [--sig FILE]... executable
 //        ded-gui --dump-state [--sig FILE]... executable
 // The last two are headless verification hooks: they load the file,
@@ -57,9 +58,12 @@ int main(int argc, char *argv[])
     bool graph = false;
     QStringList sig_files;
     QStringList proto_files;
+    QStringList annot_files;
+    QStringList annot_ops; // --annot-op, headless test hook
     const QStringList args = app.arguments().mid(1);
     for (int i = 0; i < args.size(); ++i) {
         if ((args[i] == "--sig" || args[i] == "--proto" ||
+             args[i] == "--annot" || args[i] == "--annot-op" ||
              args[i] == "--screenshot") &&
             i + 1 >= args.size()) {
             std::fprintf(stderr, "ded-gui: %s needs an argument\n",
@@ -70,6 +74,10 @@ int main(int argc, char *argv[])
             sig_files << args[++i];
         else if (args[i] == "--proto")
             proto_files << args[++i];
+        else if (args[i] == "--annot")
+            annot_files << args[++i];
+        else if (args[i] == "--annot-op")
+            annot_ops << args[++i];
         else if (args[i] == "--screenshot")
             screenshot = args[++i];
         else if (args[i] == "--graph")
@@ -80,6 +88,7 @@ int main(int argc, char *argv[])
             std::fprintf(stderr,
                          "ded-gui: unknown option %s\n"
                          "usage: ded-gui [--sig FILE]... [--proto FILE]... "
+                         "[--annot FILE]... "
                          "[--dump-state | --screenshot OUT.png [--graph]] "
                          "[executable]\n",
                          qPrintable(args[i]));
@@ -95,11 +104,21 @@ int main(int argc, char *argv[])
     MainWindow window;
     window.set_sig_files(sig_files);
     window.set_proto_files(proto_files);
+    window.set_annot_files(annot_files);
     window.show();
 
     if (!file.isEmpty() && !window.open_file(file, dump_state || !screenshot.isEmpty())) {
         if (dump_state || !screenshot.isEmpty()) {
             std::fprintf(stderr, "ded-gui: cannot open %s\n", qPrintable(file));
+            return 1;
+        }
+    }
+
+    for (const QString& op : annot_ops) {
+        QString error;
+        if (!window.apply_annot_op(op, error)) {
+            std::fprintf(stderr, "ded-gui: annotation operation failed: %s\n",
+                         qPrintable(error));
             return 1;
         }
     }
@@ -122,6 +141,13 @@ int main(int argc, char *argv[])
                 ++named;
         std::printf("named functions: %d\n", named);
         std::printf("graph blocks (main): %d\n", window.graph_blocks());
+        std::printf("annotations: %zu\n", session.annotations().entries.size());
+        for (const FunctionInfo& function : session.functions())
+            if (function.user_code || function.renamed)
+                std::printf("user function: %s %s%s\n",
+                            qPrintable(function.address),
+                            qPrintable(function.name),
+                            function.user_code ? " [user code]" : "");
         return 0;
     }
 

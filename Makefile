@@ -4,7 +4,7 @@ LDFLAGS = -lcapstone
 
 all: ded ded-siggen
 
-ded: main.o core.o options.o binary.o analyzer.o disassembler.o utils.o insnfmt.o unpack.o ne.o omf.o compiler.o flirt.o proto.o
+ded: main.o annot.o core.o options.o binary.o analyzer.o disassembler.o utils.o insnfmt.o unpack.o ne.o omf.o compiler.o flirt.o proto.o
 	${CXX} ${CXXFLAGS} $^ -o $@ ${LDFLAGS}
 
 ded-siggen: siggen.o omf.o flirt.o

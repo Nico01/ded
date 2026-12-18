@@ -13,6 +13,7 @@ Options::Options(int argc, char *argv[])
         {"no-unpack", no_argument, nullptr, 'U'},
         {"sig", required_argument, nullptr, 'S'},
         {"proto", required_argument, nullptr, 'P'},
+        {"annot", required_argument, nullptr, 'A'},
         {nullptr, 0, nullptr, 0},
     };
 
@@ -56,6 +57,10 @@ Options::Options(int argc, char *argv[])
             proto_files.emplace_back(optarg);
             recursive = true; // annotation needs the analysis
             break;
+        case 'A':
+            annot_files.emplace_back(optarg);
+            recursive = true; // user annotations need the analysis
+            break;
         default:
             usage(argv[0]);
         }
@@ -83,6 +88,13 @@ Options::Options(int argc, char *argv[])
         "\t--proto FILE\n"
         "\t      extra function prototypes (repeatable, implies -r):\n"
         "\t      proto<TAB>name<TAB>return type<TAB>type name, type name, ...\n"
+        "\t--annot FILE\n"
+        "\t      user annotations (repeatable, implies -r), one per line,\n"
+        "\t      tab-separated: code<TAB>address, data<TAB>address[<TAB>length],\n"
+        "\t      name<TAB>address<TAB>identifier, comment<TAB>address<TAB>text.\n"
+        "\t      Addresses as printed (0000:0295, or 0x295 for a .COM).\n"
+        "\t      code seeds a function entry, data forces bytes to print\n"
+        "\t      as data even when reached, name renames a label everywhere.\n"
         "\t-U, --no-unpack\n"
         "\t      do not decompress LZEXE/PKLITE/EXEPACK-packed executables, and\n"
         "\t      analyse the DOS stub of an NE (16-bit Windows/OS/2) file,\n"

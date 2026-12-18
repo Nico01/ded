@@ -17,6 +17,7 @@ struct Options {
     bool no_unpack = false;
     std::vector<std::string> sig_files; // --sig signature databases
     std::vector<std::string> proto_files; // --proto prototype files
+    std::vector<std::string> annot_files; // --annot user annotation files
     uint64_t ep = 0;
 
     Options(int argc, char *argv[]);

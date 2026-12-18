@@ -1197,7 +1197,7 @@ std::optional<uint64_t> label_typed_data(const Binary& b, Analyzer::Result& r,
     auto [it, ok] = r.data.try_emplace(
         *at, Analyzer::DataLabel{.value = *at, .seg = seg, .off = off, .name = {},
                                  .assumed = assumed, .is_string = is_string,
-                                 .str_len = str_len, .type_note = {}, .type_evidence = {}, .xref = {}});
+                                 .str_len = str_len, .type_note = {}, .type_evidence = {}, .xref = {}, .user_name = {}});
     Analyzer::DataLabel& label = it->second;
     if (label.assumed && !assumed) {
         label.seg = seg;

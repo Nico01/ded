@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "annot.h"
 #include "binary.h"
 #include "disassembler.h"
 
@@ -37,6 +38,8 @@ struct Address {
     std::vector<std::string> sig_candidates; // ambiguous library matches
     std::string inferred_proto;              // inferred prototype, when established
     std::vector<std::string> inferred_evidence; // per-parameter/return evidence
+    std::string user_name;  // name from a user annotation, wins over `name`
+    bool user_code = false; // seeded by a `code` user annotation
 };
 
 // One instruction reached by the traversal
@@ -83,6 +86,7 @@ struct DataLabel {
     std::string type_note; // C type from a prototype argument or inference
     std::string type_evidence; // where the inferred type came from
     std::vector<DataXRef> xref{};
+    std::string user_name; // name from a user annotation, wins over `name`
 };
 
 // An operand that refers to a labelled location, so the listing can print
@@ -142,12 +146,26 @@ struct Result {
     size_t infer_vars = 0;              // variables (global/local) typed
     size_t infer_funcs = 0;             // user functions with an inferred prototype
     size_t infer_conflicts = 0;         // locations with conflicting type evidence
+    // User annotations (--annot / GUI sidecar), when any applied
+    std::vector<std::pair<uint64_t, uint64_t>> forced_data; // byte ranges
+    std::map<uint64_t, std::string> user_comments;          // by file offset
+    size_t annot_code = 0;     // user-forced function entries seeded
+    size_t annot_data = 0;     // forced-data ranges
+    size_t annot_names = 0;    // user names applied
+    size_t annot_comments = 0; // user comments applied
+    size_t annot_blocked = 0;  // branches/seeds into forced data, not followed
+    size_t annot_warnings = 0; // annotations skipped or clipped
 };
 
 // `seeds` are extra entry points (function-pointer arguments found by
 // prototype annotation) explored like NE entries and OMF publics.
+// `annot` carries the user annotations resolved against this image
+// (code seeds, forced-data ranges); names and comments are applied
+// afterwards with Annot::apply, once FLIRT/prototype annotation has
+// seen the original names.
 Result analyze(const Binary& b, const Disasm::Disassembler& d,
-               const std::vector<Binary::SeedEntry>& seeds = {});
+               const std::vector<Binary::SeedEntry>& seeds = {},
+               const Annot::Resolved *annot = nullptr);
 
 // Return true if the instruction terminates the program (ah: 0xff if unknown)
 bool is_exit(const cs_insn& insn, uint8_t ah);

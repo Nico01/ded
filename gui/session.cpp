@@ -66,7 +66,8 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
     // line, where --sig/--proto imply -r: never silently ignore them
     // because the Recursive box happens to be off.
     GuiOptions options = requested;
-    if (!options.sig_files.empty() || !options.proto_files.empty())
+    if (!options.sig_files.empty() || !options.proto_files.empty() ||
+        !options.annot_files.empty())
         options.recursive = true;
     try {
         // The core's Options is built from argv, exactly as the CLI
@@ -101,6 +102,26 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
         std::optional<Analyzer::Result> result;
         QString stats;
 
+        // User annotations: --annot files plus the sidecar next to
+        // the binary, when one exists. A malformed sidecar is an
+        // error like any other malformed database: reported, never
+        // silently ignored.
+        Annot::Set file_annot;
+        for (const QString& file : options.annot_files)
+            Annot::load_file(file.toStdString(), file_annot);
+        Annot::Set sidecar;
+        const QString sidecar_path = path + ".ded-annot";
+        if (QFileInfo::exists(sidecar_path))
+            Annot::load_file(sidecar_path.toStdString(), sidecar);
+        Annot::Set annot = file_annot;
+        annot.entries.insert(annot.entries.end(), sidecar.entries.begin(),
+                             sidecar.entries.end());
+        annot.files.insert(annot.files.end(), sidecar.files.begin(),
+                           sidecar.files.end());
+        if (!annot.empty())
+            options.recursive = true;
+        const Annot::Resolved resolved = Annot::resolve(*bin, annot);
+
         if (options.recursive) {
             // The same pipeline as main.cpp's disasm(): analyse in
             // Intel syntax, recognise library functions, annotate
@@ -113,7 +134,7 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
             for (const QString& proto : options.proto_files)
                 Proto::load_prototypes(proto.toStdString(), prototypes);
 
-            result = Analyzer::analyze(*bin, *dis);
+            result = Analyzer::analyze(*bin, *dis, {}, &resolved);
             if (!options.sig_files.empty() || !options.proto_files.empty()) {
                 std::vector<Binary::SeedEntry> seeds;
                 for (int pass = 0; pass < 2; ++pass) {
@@ -133,12 +154,16 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
                     }
                     if (!fresh || pass == 1)
                         break;
-                    result = Analyzer::analyze(*bin, *dis, seeds);
+                    result = Analyzer::analyze(*bin, *dis, seeds, &resolved);
                 }
             }
+            Annot::apply(*bin, *result, resolved);
             stats = capture([&] { print_stats(*bin, *result); });
         }
 
+        annot_ = std::move(annot);
+        sidecar_ = std::move(sidecar);
+        file_annot_ = std::move(file_annot);
         bin_ = std::move(bin);
         dis_ = std::move(dis);
         result_ = std::move(result);
@@ -194,6 +219,8 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
             if (result_->sig_used)
                 parts << QString("%1 library functions recognised")
                              .arg(result_->sig_recognised);
+            if (!annot_.empty())
+                parts << QString("%1 user annotations").arg(annot_.entries.size());
         }
         banner_ = parts.join("  —  ");
 
@@ -245,7 +272,13 @@ std::vector<FunctionInfo> Session::functions() const
         info.address = qs(bin_->addr_str(label.seg, label.off));
         info.file_off = off;
         info.library = !label.library.empty();
+        info.user_code = label.user_code;
+        info.renamed = !label.user_name.empty();
         QStringList detail;
+        if (label.user_code)
+            detail << "code forced by user annotation";
+        if (!label.user_name.empty())
+            detail << "renamed by user annotation";
         if (!label.library.empty())
             detail << QString("library: %1").arg(qs(label.library));
         if (!label.inferred_proto.empty())
@@ -433,4 +466,95 @@ std::optional<uint64_t> Session::target_at_insn(uint64_t file_off,
         target && name_at(*target) == name)
         return target;
     return std::nullopt;
+}
+
+QString Session::address_text(uint64_t file_off) const
+{
+    if (!bin_)
+        return {};
+    if (result_) {
+        if (const auto it = result_->code.find(file_off); it != result_->code.end())
+            return qs(bin_->addr_str(it->second.seg, it->second.off));
+        if (const auto it = result_->labels.find(file_off);
+            it != result_->labels.end())
+            return qs(bin_->addr_str(it->second.seg, it->second.off));
+        if (const auto it = result_->data.find(file_off); it != result_->data.end())
+            return qs(bin_->addr_str(it->second.seg, it->second.off));
+    }
+    if (bin_->segmented()) {
+        for (const Binary::SegView& seg : bin_->segment_views())
+            if (file_off >= seg.image_off && file_off < seg.image_off + seg.alloc)
+                return qs(bin_->addr_str(
+                    seg.seg_value,
+                    static_cast<uint16_t>(file_off - seg.image_off)));
+        return {};
+    }
+    if (bin_->type == Bin_type::Com)
+        return QString("0x%1").arg(bin_->to_linear(file_off), 6, 16, QChar('0'));
+    const uint32_t linear = bin_->to_linear(file_off);
+    return qs(bin_->addr_str(static_cast<uint16_t>(linear >> 4),
+                             static_cast<uint16_t>(linear & 0xf)));
+}
+
+bool Session::add_annotation(Annot::Entry entry, QString& error)
+{
+    if (!loaded()) {
+        error = "nothing loaded";
+        return false;
+    }
+    try {
+        Annot::Set next = sidecar_;
+        const auto same_addr = [&](const Annot::Entry& e) {
+            return e.seg == entry.seg && e.off == entry.off;
+        };
+        switch (entry.kind) {
+        case Annot::Kind::Name:
+            std::erase_if(next.entries, [&](const Annot::Entry& e) {
+                return e.kind == Annot::Kind::Name && same_addr(e);
+            });
+            if (!entry.text.empty()) {
+                // Duplicate user names are rejected, as in the file
+                for (const Annot::Entry& e : file_annot_.entries)
+                    if (e.kind == Annot::Kind::Name && e.text == entry.text &&
+                        !same_addr(e))
+                        throw std::runtime_error{
+                            "name '" + entry.text +
+                            "' is already used by another annotation"};
+                for (const Annot::Entry& e : next.entries)
+                    if (e.kind == Annot::Kind::Name && e.text == entry.text)
+                        throw std::runtime_error{
+                            "name '" + entry.text +
+                            "' is already used by another annotation"};
+                next.entries.push_back(entry);
+            }
+            break;
+        case Annot::Kind::Code:
+            std::erase_if(next.entries, [&](const Annot::Entry& e) {
+                return (e.kind == Annot::Kind::Data && same_addr(e)) ||
+                       (e.kind == Annot::Kind::Code && same_addr(e));
+            });
+            next.entries.push_back(entry);
+            break;
+        case Annot::Kind::Data:
+            std::erase_if(next.entries, [&](const Annot::Entry& e) {
+                return (e.kind == Annot::Kind::Code && same_addr(e)) ||
+                       (e.kind == Annot::Kind::Data && same_addr(e));
+            });
+            next.entries.push_back(entry);
+            break;
+        case Annot::Kind::Comment:
+            std::erase_if(next.entries, [&](const Annot::Entry& e) {
+                return e.kind == Annot::Kind::Comment && same_addr(e);
+            });
+            if (!entry.text.empty())
+                next.entries.push_back(entry);
+            break;
+        }
+        Annot::save_file(sidecar_path().toStdString(), next);
+        sidecar_ = std::move(next);
+        return true;
+    } catch (const std::exception& e) {
+        error = qs(e.what());
+        return false;
+    }
 }

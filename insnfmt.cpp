@@ -176,6 +176,8 @@ void print_insn_r(const cs_insn& insn, const std::string& addr, uint8_t r_ah, bo
 
 std::string label_name(const Binary& b, const Analyzer::Address& a)
 {
+    if (!a.user_name.empty())
+        return a.user_name; // a user rename wins over every other name
     if (!a.name.empty())
         return a.name;
 
@@ -212,6 +214,10 @@ void print_label(const Binary& b, const Analyzer::Address& a)
     using enum Analyzer::Address_type;
 
     auto library = [&] {
+        if (!a.user_name.empty())
+            out("; renamed by user annotation\n");
+        if (a.user_code)
+            out("; code forced by user annotation\n");
         if (!a.inferred_proto.empty()) {
             out("; inferred prototype: {}\n", a.inferred_proto);
             for (const std::string& e : a.inferred_evidence)
@@ -255,6 +261,8 @@ void print_label(const Binary& b, const Analyzer::Address& a)
 
 std::string data_label_name(const Binary& b, const Analyzer::DataLabel& a)
 {
+    if (!a.user_name.empty())
+        return a.user_name;
     if (!a.name.empty())
         return a.name;
     return (a.is_string ? "str_" : "data_") + b.addr_str(a.seg, a.off);
@@ -295,6 +303,8 @@ void print_data_xref(const Binary& b, const Analyzer::DataLabel& a)
 void print_data_label(const Binary& b, const Analyzer::DataLabel& a)
 {
     out("\n; {}", data_label_name(b, a));
+    if (!a.user_name.empty())
+        out(" (renamed by user annotation)");
     if (!a.type_note.empty())
         out(" : {}", a.type_note);
     if (!a.type_evidence.empty())

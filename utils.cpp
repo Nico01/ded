@@ -126,6 +126,12 @@ void print_stats(const Binary& bin, const Analyzer::Result& r)
             "labelled via stack, {} unresolved ({})\n",
             r.proto_calls, r.proto_args, r.proto_strings, r.proto_unresolved,
             r.proto_model);
+    if (r.annot_code || r.annot_data || r.annot_names || r.annot_comments ||
+        r.annot_warnings)
+        err("; User annotations: {} code, {} data ranges, {} names, {} comments"
+            " - {} branches/seeds into forced data not followed, {} warnings\n",
+            r.annot_code, r.annot_data, r.annot_names, r.annot_comments,
+            r.annot_blocked, r.annot_warnings);
     if (r.infer_used)
         err("; Type inference: {} variables typed, {} user functions with an "
             "inferred prototype, {} conflicting\n",

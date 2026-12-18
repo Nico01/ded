@@ -110,7 +110,7 @@ void add_label(Analyzer::Result& r, csh handle, const cs_insn& insn, uint64_t fr
                uint64_t file, Analyzer::Address_type type)
 {
     auto [it, ok] = r.labels.try_emplace(
-        file, Analyzer::Address{.value = file, .seg = target.seg, .off = target.off, .type = type, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}});
+        file, Analyzer::Address{.value = file, .seg = target.seg, .off = target.off, .type = type, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}, .user_name = {}, .user_code = false});
 
     it->second.xref.push_back(
         Analyzer::XRef{from, seg, static_cast<uint16_t>(insn.address), insn.id, cs_insn_name(handle, insn.id)});
@@ -134,7 +134,8 @@ bool decode(const Binary& b, csh handle, uint64_t file, uint16_t off, cs_insn *i
 // Follow the control flow from every address in the work list. Each
 // instruction is decoded once: a path stops when it reaches one already seen.
 void explore(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r,
-             std::vector<uint8_t>& owned, std::deque<Loc>& work)
+             std::vector<uint8_t>& owned, std::deque<Loc>& work,
+             const Annot::Resolved *annot = nullptr)
 {
     const csh handle = d.handle;
     const auto insn = d.make_insn();
@@ -155,10 +156,19 @@ void explore(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r
                 break;
             }
 
+            // User-forced data wins over reachability: a path that
+            // runs into it stops, and so does an instruction that
+            // would run across its start.
+            if (annot && annot->is_data(addr))
+                break;
+
             if (!decode(b, handle, addr, loc.off, insn.get())) {
                 ++r.invalid;
                 break;
             }
+
+            if (annot && annot->touches_data(addr, insn->size))
+                break;
 
             bool clash = false;
 
@@ -709,7 +719,7 @@ std::pair<uint64_t, std::string> add_data_ref(Analyzer::Result& r, uint64_t targ
         target, Analyzer::DataLabel{.value = target, .seg = seg, .off = off,
                                     .name = sanitize_name(name),
                                     .assumed = xref.assumed, .is_string = is_string,
-                                    .str_len = str_len, .type_note = {}, .type_evidence = {}, .xref = {}});
+                                    .str_len = str_len, .type_note = {}, .type_evidence = {}, .xref = {}, .user_name = {}});
     Analyzer::DataLabel& label = it->second;
 
     if (!ok) {
@@ -783,7 +793,8 @@ uint16_t read16(const Binary& b, uint64_t file);
 
 size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
                     const cs_insn& insn, uint64_t addr, const Values& v, const std::vector<Past>& past,
-                    Analyzer::Insn& in, std::optional<uint16_t> try_seg = std::nullopt)
+                    Analyzer::Insn& in, std::optional<uint16_t> try_seg = std::nullopt,
+                    const Annot::Resolved *annot = nullptr)
 {
     const cs_x86& x = insn.detail->x86;
 
@@ -875,8 +886,8 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
 
     const auto at = b.to_file(seg, static_cast<uint16_t>(table + idx.add));
 
-    if (!at)
-        return 0;
+    if (!at || (annot && annot->is_data(*at)))
+        return 0; // a table the user marked as data seeds nothing
 
     const uint64_t file = *at;
 
@@ -978,7 +989,8 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
 // `call dword ptr [bx]` with bx known. The segment word is relocated, which
 // is what makes the pointer recognisable.
 bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
-                const cs_insn& insn, uint64_t addr, const Values& v, Analyzer::Insn& in)
+                const cs_insn& insn, uint64_t addr, const Values& v, Analyzer::Insn& in,
+                const Annot::Resolved *annot = nullptr)
 {
     const cs_x86& x = insn.detail->x86;
 
@@ -1022,8 +1034,8 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
 
     const auto at = b.to_file(seg, static_cast<uint16_t>(off));
 
-    if (!at || *at + 4 > b.fsize())
-        return false;
+    if (!at || *at + 4 > b.fsize() || (annot && annot->is_data(*at)))
+        return false; // a pointer the user marked as data seeds nothing
 
     const uint64_t file = *at;
 
@@ -1070,7 +1082,8 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
 // the block tracking forgets the setup at the loop label.
 bool follow_linear(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
                    const cs_insn& insn, uint64_t addr, const Values& v, Analyzer::Insn& in,
-                   const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup)
+                   const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup,
+                   const Annot::Resolved *annot = nullptr)
 {
     const cs_x86& x = insn.detail->x86;
     if ((insn.id != X86_INS_JMP && insn.id != X86_INS_CALL) || x.op_count != 1 ||
@@ -1126,8 +1139,9 @@ bool follow_linear(const Binary& b, csh handle, Analyzer::Result& r, std::deque<
     for (size_t i = 0; i < count; ++i) {
         const uint16_t slot_off = static_cast<uint16_t>(*table_base + m.disp + i * step);
         const auto slot = b.to_file(seg, slot_off);
-        if (!slot || *slot + 2 > b.fsize() || *slot < b.image)
-            return false;
+        if (!slot || *slot + 2 > b.fsize() || *slot < b.image ||
+            (annot && annot->is_data(*slot)))
+            return false; // a table the user marked as data seeds nothing
         if (i == 0)
             first_slot = *slot;
         const Loc target{in.seg, read16(b, *slot)};
@@ -1178,7 +1192,8 @@ bool follow_linear(const Binary& b, csh handle, Analyzer::Result& r, std::deque<
 // (certain vs probable) is graded later, in grade_near().
 bool follow_near(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
                  const cs_insn& insn, uint64_t addr, const Values& v, Analyzer::Insn& in,
-                 const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup)
+                 const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup,
+                 const Annot::Resolved *annot = nullptr)
 {
     const cs_x86& x = insn.detail->x86;
     const bool is_call = insn.id == X86_INS_CALL;
@@ -1235,8 +1250,9 @@ bool follow_near(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Lo
         slot_off = static_cast<uint16_t>(off);
         assumed = sr.assumed;
         const auto at = b.to_file(slot_seg, slot_off);
-        if (!at || *at + 2 > b.fsize() || *at < b.image)
-            return false;
+        if (!at || *at + 2 > b.fsize() || *at < b.image ||
+            (annot && annot->is_data(*at)))
+            return false; // a slot the user marked as data seeds nothing
         slot_file = *at;
         target_off = read16(b, *at);
         via = std::format("near pointer at {}", b.addr_str(slot_seg, slot_off));
@@ -1381,7 +1397,7 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
 
         auto [it, ok] = r.labels.try_emplace(
             file, Analyzer::Address{.value = file, .seg = seg, .off = off,
-                                    .type = Analyzer::Address_type::Handler, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}});
+                                    .type = Analyzer::Address_type::Handler, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}, .user_name = {}, .user_code = false});
 
         if (!ok && it->second.type != Analyzer::Address_type::Start &&
             it->second.type != Analyzer::Address_type::Call)
@@ -1460,7 +1476,8 @@ bool follow_dos(const Binary& b, Analyzer::Result& r, std::deque<Loc>& work, uin
 // instruction was decoded makes the registers unknown there: if that turns an
 // exit into an ordinary call, the code after it must be explored.
 bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r, std::deque<Loc>& work,
-              const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup)
+              const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup,
+              const Annot::Resolved *annot = nullptr)
 {
     const csh handle = d.handle;
     const auto insn = d.make_insn();
@@ -1528,11 +1545,11 @@ bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& 
 
                 auto resolve = [&](const Values& vals, const std::vector<Past>& hist) {
                     return (dgroup && !vals.ds.known &&
-                            follow_table(b, handle, r, work, *insn, addr, vals, hist, in, dgroup) > 0) ||
-                           follow_table(b, handle, r, work, *insn, addr, vals, hist, in) > 0 ||
-                           follow_far(b, handle, r, work, *insn, addr, vals, in) ||
-                           follow_linear(b, handle, r, work, *insn, addr, vals, in, owned, dgroup) ||
-                           follow_near(b, handle, r, work, *insn, addr, vals, in, owned, dgroup);
+                            follow_table(b, handle, r, work, *insn, addr, vals, hist, in, dgroup, annot) > 0) ||
+                           follow_table(b, handle, r, work, *insn, addr, vals, hist, in, std::nullopt, annot) > 0 ||
+                           follow_far(b, handle, r, work, *insn, addr, vals, in, annot) ||
+                           follow_linear(b, handle, r, work, *insn, addr, vals, in, owned, dgroup, annot) ||
+                           follow_near(b, handle, r, work, *insn, addr, vals, in, owned, dgroup, annot);
                 };
                 if (in.note.empty() && resolve(values, past))
                     changed = true;
@@ -1887,12 +1904,22 @@ bool Analyzer::is_exit(const cs_insn& insn, uint8_t ah)
 }
 
 Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& d,
-                                   const std::vector<Binary::SeedEntry>& seeds)
+                                   const std::vector<Binary::SeedEntry>& seeds,
+                                   const Annot::Resolved *annot)
 {
     Analyzer::Result r;
 
+    if (annot) {
+        r.forced_data = annot->data_ranges;
+        r.annot_code = annot->code.size();
+        r.annot_data = annot->data_ranges.size();
+        r.annot_names = annot->name_count;
+        r.annot_comments = annot->comment_count;
+        r.annot_warnings = annot->warnings.size();
+    }
+
     r.labels.emplace(b.entry, Analyzer::Address{.value = b.entry, .seg = b.entry_seg,
-                                                .off = b.entry_off, .type = Analyzer::Address_type::Start, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}});
+                                                .off = b.entry_off, .type = Analyzer::Address_type::Start, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}, .user_name = {}, .user_code = false});
     r.segs.insert(b.entry_seg);
 
     // Bytes that belong to a decoded instruction. Not vector<bool>: its
@@ -1909,9 +1936,13 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
         const auto file = b.to_file(e.seg, e.off);
         if (!file)
             continue;
+        if (annot && annot->is_data(*file)) {
+            ++r.annot_blocked; // user data wins over every seed
+            continue;
+        }
         auto [it, ok] = r.labels.try_emplace(
             *file, Analyzer::Address{.value = *file, .seg = e.seg, .off = e.off,
-                                     .type = Analyzer::Address_type::Call, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}});
+                                     .type = Analyzer::Address_type::Call, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}, .user_name = {}, .user_code = false});
         if (!e.name.empty() && it->second.name.empty()) {
             // Label names must be one token
             std::string name = e.name;
@@ -1924,21 +1955,39 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
         work.push_back(Loc{e.seg, e.off});
     }
 
+    // User-forced code entries (`code` annotations): seeded as
+    // functions, marked as such, explored like any other entry.
+    if (annot)
+        for (const Annot::Resolved::Seed& seed : annot->code) {
+            auto [it, ok] = r.labels.try_emplace(
+                seed.file,
+                Analyzer::Address{.value = seed.file, .seg = seed.seg, .off = seed.off,
+                                  .type = Analyzer::Address_type::Call, .name = {},
+                                  .library = {}, .sig_candidates = {},
+                                  .inferred_proto = {}, .inferred_evidence = {}, .user_name = {}, .user_code = false});
+            if (it->second.type != Analyzer::Address_type::Start)
+                it->second.type = Analyzer::Address_type::Call;
+            it->second.user_code = true;
+            it->second.xref.push_back(
+                Analyzer::XRef{seed.file, seed.seg, seed.off, 0, "user annotation"});
+            work.push_back(Loc{seed.seg, seed.off});
+        }
+
     // A relocated word with a word before it is a far pointer in the data:
     // a function pointer table, a handler, a vtable. Follow it.
     for (uint64_t file : b.far_reloc) {
-        if (file < b.image + 2)
-            continue;
+        if (file < b.image + 2 || (annot && annot->is_data(file - 2)))
+            continue; // a pointer the user marked as data seeds nothing
 
         const Loc target{read16(b, file), read16(b, file - 2)};
         const auto to = b.to_file(target.seg, target.off);
 
-        if (!to || *to == b.entry)
+        if (!to || *to == b.entry || (annot && annot->is_data(*to)))
             continue;
 
         auto [it, ok] = r.labels.try_emplace(
             *to, Analyzer::Address{.value = *to, .seg = target.seg, .off = target.off,
-                                   .type = Analyzer::Address_type::Call, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}});
+                                   .type = Analyzer::Address_type::Call, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}, .user_name = {}, .user_code = false});
 
         uint16_t xseg;
         uint16_t xoff;
@@ -1968,8 +2017,17 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
 
     const std::optional<uint16_t> dgroup = establish_dgroup(b, d.handle);
     do {
-        explore(b, d, r, owned, work);
-    } while (annotate(b, d, r, work, owned, dgroup));
+        explore(b, d, r, owned, work, annot);
+    } while (annotate(b, d, r, work, owned, dgroup, annot));
+
+    // Branches and calls into forced data: reported, not followed.
+    // (Seeds blocked above are already counted.)
+    if (annot)
+        for (const auto& [addr, label] : r.labels)
+            if (!label.visited && annot->is_data(addr))
+                for (const Analyzer::XRef& x : label.xref)
+                    if (x.istr != "user annotation")
+                        ++r.annot_blocked;
 
     for (auto& [addr, label] : r.labels) {
         label.visited = r.code.contains(addr);

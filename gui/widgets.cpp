@@ -295,8 +295,7 @@ int CfgView::build(const Session& session, uint64_t function_off, uint64_t funct
         size_t size = bin.fsize() - off;
         Decoded d;
         d.size = in.size;
-        if (cs_disasm_iter(session.disassembler().handle, &code, &size, &addr,
-                           insn.get())) {
+        if (Disasm::decode(session.disassembler().handle, code, size, addr, insn.get())) {
             d.text = QString("%1 %2").arg(insn->mnemonic, insn->op_str).trimmed();
             d.target = Analyzer::direct_target(session.disassembler().handle, bin,
                                                *insn, in.seg);

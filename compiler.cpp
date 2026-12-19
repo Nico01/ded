@@ -92,7 +92,7 @@ std::vector<Tok> decode_from(const Binary& b, const Disasm::Disassembler& d,
         size_t size = b.fsize() - *file;
         if (!b.segmented())
             size = std::min<size_t>(size, 0x10000 - off);
-        if (!cs_disasm_iter(d.handle, &code, &size, &addr, insn.get()))
+        if (!Disasm::decode(d.handle, code, size, addr, insn.get()))
             break;
 
         Tok t;

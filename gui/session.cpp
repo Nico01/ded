@@ -515,7 +515,7 @@ std::optional<uint64_t> Session::target_at_insn(uint64_t file_off,
     uint64_t addr = insn_it->second.off;
     const uint8_t *code = &bin_->data[file_off];
     size_t size = bin_->fsize() - file_off;
-    if (!cs_disasm_iter(dis_->handle, &code, &size, &addr, insn.get()))
+    if (!Disasm::decode(dis_->handle, code, size, addr, insn.get()))
         return std::nullopt;
     if (const auto target = Analyzer::direct_target(dis_->handle, *bin_, *insn,
                                                     insn_it->second.seg);

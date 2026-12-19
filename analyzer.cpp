@@ -129,7 +129,7 @@ bool decode(const Binary& b, csh handle, uint64_t file, uint16_t off, cs_insn *i
     size_t size = std::min<size_t>(b.fsize() - file, 0x10000 - off);
     uint64_t addr = off;
 
-    return cs_disasm_iter(handle, &code, &size, &addr, insn) && insn->id != 0; // id 0: SKIPDATA
+    return Disasm::decode(handle, code, size, addr, insn) && insn->id != 0; // id 0: SKIPDATA
 }
 
 // Follow the control flow from every address in the work list. Each

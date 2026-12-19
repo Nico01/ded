@@ -31,6 +31,16 @@ and PowerBASIC startups are recognised, with the memory model and a
 `main` label when the startup calls main in the usual way. Nothing is
 reported when no signature matches.
 
+Floating-point instructions emulated through the DOS language
+runtimes' 8087 emulator interrupts are decoded as the x87
+instruction they stand for: `int 34h`-`int 3Bh` is the ESC opcode
+D8h-DFh followed by its ModR/M byte and displacement, `int 3Ch` the
+form with a segment override, `int 3Dh` a standalone FWAIT and
+`int 3Eh` Borland's shortcut call with its subcode. The listing
+annotates them (`; emulated 8087 (int 35h)`), so the assumption is
+visible where a program might instead use those vectors itself;
+bytes that do not fit the scheme stay a literal `int`.
+
 Near indirect branches are resolved from the static contents of the
 pointer they go through: `call word ptr [addr]`, `call [bx+2]` with
 bx holding a known table address (the vtable shape), a known register

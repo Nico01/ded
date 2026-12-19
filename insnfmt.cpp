@@ -2,6 +2,7 @@
 #include <span>
 #include <string_view>
 
+#include "disassembler.h"
 #include "insnfmt.h"
 #include "utils.h"
 
@@ -120,6 +121,47 @@ constexpr std::array<std::string_view, 109> int21h{
     "Extended open file", // 0x6c,
 };
 
+// Borland int 3Eh shortcut subcodes (RBIL table 03195), by subcode
+constexpr std::array<std::string_view, 18> shortcut_3e{
+    "load 8086 stack with 8087 registers", // 0xdc, + register count
+    "load 8087 registers from 8086 stack", // 0xde, + register count
+    "compare TOS/R1, single precision, pop twice", // 0xe0
+    "compare TOS/R1, double precision, pop twice", // 0xe2
+    "compare TOS/R1, pop twice",                   // 0xe4
+    "compare TOS/R1, pop",                         // 0xe6
+    "ftst",                                        // 0xe8
+    "fxam",                                        // 0xea
+    "sin(ST0)",                                    // 0xec
+    "cos(ST0)",                                    // 0xee
+    "tan(ST0)",                                    // 0xf0
+    "atan(ST0)",                                   // 0xf2
+    "ln(ST0)",                                     // 0xf4
+    "log2(ST0)",                                   // 0xf6
+    "log10(ST0)",                                  // 0xf8
+    "e**ST0",                                      // 0xfa
+    "2**ST0",                                      // 0xfc
+    "10**ST0",                                     // 0xfe
+};
+
+// "; emulated 8087 (int 35h)" for an instruction the floating-point
+// emulator would execute, empty for a literal instruction
+std::string emulated_comment(const cs_insn& insn)
+{
+    const std::optional<uint8_t> vector = Disasm::emulated_8087_int(insn);
+    if (!vector)
+        return {};
+
+    if (*vector == 0x3e) {
+        // The subcode is the byte before the trailing NOP/count,
+        // wherever any prefixes left it
+        const uint8_t subcode = insn.bytes[insn.size - 2];
+        return std::format("; Borland 8087 shortcut (int 3eh {:#04x}): {}",
+                           subcode, shortcut_3e[(subcode - 0xdc) / 2]);
+    }
+
+    return std::format("; emulated 8087 (int {:#04x})", *vector);
+}
+
 std::string opcodes_str(const cs_insn& insn)
 {
     std::string s;
@@ -135,7 +177,9 @@ std::string opcodes_str(const cs_insn& insn)
 void print_insn(const cs_insn& insn, const std::string& addr, uint64_t file_off)
 {
     mark_line({file_off, LineInfo::Instruction});
-    out("{}:\t {:<20}\t{}  {}\n", addr, opcodes_str(insn), insn.mnemonic, insn.op_str);
+    const std::string comment = emulated_comment(insn);
+    out("{}:\t {:<20}\t{}  {} {}\n", addr, opcodes_str(insn), insn.mnemonic,
+        insn.op_str, comment);
 }
 
 void print_insn_r(const cs_insn& insn, const std::string& addr, uint64_t file_off,
@@ -161,6 +205,9 @@ void print_insn_r(const cs_insn& insn, const std::string& addr, uint64_t file_of
             break;
         }
     }
+
+    if (comment.empty())
+        comment = emulated_comment(insn);
 
     if (comment.empty())
         comment = note;

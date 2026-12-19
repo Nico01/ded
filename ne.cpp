@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "ne.h"
+#include "reader.h"
 
 namespace {
 
@@ -14,23 +15,17 @@ namespace {
     throw std::runtime_error{std::format("NE executable: {}", what)};
 }
 
-struct Reader {
+struct TableReader {
     const std::vector<uint8_t>& d;
+    Reader::Checked<void (*)()> checked{
+        d, [] { corrupt("table runs past the end of the file"); }};
 
     [[nodiscard]] bool fits(uint64_t at, uint64_t len) const
     {
-        return at <= d.size() && len <= d.size() - at;
+        return checked.fits(at, len);
     }
-    [[nodiscard]] uint16_t u16(uint64_t at) const
-    {
-        if (!fits(at, 2))
-            corrupt("table runs past the end of the file");
-        return static_cast<uint16_t>(d[at] | (d[at + 1] << 8));
-    }
-    [[nodiscard]] uint32_t u32(uint64_t at) const
-    {
-        return u16(at) | (static_cast<uint32_t>(u16(at + 2)) << 16);
-    }
+    [[nodiscard]] uint16_t u16(uint64_t at) const { return checked.u16(at); }
+    [[nodiscard]] uint32_t u32(uint64_t at) const { return checked.u32(at); }
     // Pascal string at `at`; `limit` bounds it (usually the file size)
     [[nodiscard]] std::string pascal(uint64_t at, uint64_t limit) const
     {
@@ -79,7 +74,7 @@ struct SegRaw {
 
 std::optional<NeLoaded> try_load_ne(const std::vector<uint8_t>& data)
 {
-    const Reader r{data};
+    const TableReader r{data};
 
     if (data.size() < 0x40 || data[0] != 'M' || data[1] != 'Z')
         return std::nullopt;

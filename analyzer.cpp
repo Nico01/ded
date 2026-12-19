@@ -10,6 +10,7 @@
 
 #include "analyzer.h"
 #include "core.h"
+#include "reader.h"
 
 namespace {
 
@@ -66,14 +67,14 @@ std::optional<std::pair<Loc, uint64_t>> get_target(const Binary& b, const cs_ins
         if (x.op_count != 2 || x.operands[0].type != X86_OP_IMM || x.operands[1].type != X86_OP_IMM)
             return std::nullopt;
 
-        t.seg = x.operands[0].imm;
-        t.off = x.operands[1].imm;
+        t.seg = static_cast<uint16_t>(x.operands[0].imm);
+        t.off = static_cast<uint16_t>(x.operands[1].imm);
     } else if (!indirect && x.op_count == 1 && x.operands[0].type != X86_OP_IMM) {
         return std::nullopt;
     } else if (x.op_count == 1 && x.operands[0].type == X86_OP_IMM) {
         // Near: the target stays in the segment and wraps around at 64K
         t.seg = seg;
-        t.off = x.operands[0].imm;
+        t.off = static_cast<uint16_t>(x.operands[0].imm);
     } else {
         return std::nullopt;
     }
@@ -298,7 +299,7 @@ bool byte_value(const Values& v, unsigned int reg, uint8_t& out)
     if (!w.known)
         return false;
 
-    out = high ? w.value >> 8 : w.value;
+    out = static_cast<uint8_t>(high ? w.value >> 8 : w.value);
     return true;
 }
 
@@ -418,14 +419,14 @@ void track(Values& v, const cs_insn& insn, uint64_t addr, const Binary& b, uint1
                 return;
             }
             if (imm_value(x.operands[1], imm)) {
-                offset(d, -imm);
+                offset(d, static_cast<uint16_t>(-imm));
                 return;
             }
             break;
         case X86_INS_SHL:
         case X86_INS_SAL:
             if (imm_value(x.operands[1], imm) && imm <= 4) {
-                scale(d, 1 << imm);
+                scale(d, static_cast<uint16_t>(1 << imm));
                 return;
             }
             break;
@@ -526,7 +527,7 @@ size_t table_size(const std::vector<Past>& past, int index_reg, int src_reg)
         if (past[i].op_count != 1 || past[i].operands[0].type != X86_OP_IMM)
             continue;
 
-        uint64_t to = past[i].operands[0].imm; // in the same segment as the jump
+        uint64_t to = static_cast<uint64_t>(past[i].operands[0].imm); // in the same segment as the jump
         uint64_t at = past[i].addr + past[i].size;
 
         if (to <= at || to - at > 0x40) // must land just past the jump
@@ -558,7 +559,7 @@ size_t table_size(const std::vector<Past>& past, int index_reg, int src_reg)
 
 uint16_t read16(const Binary& b, uint64_t file)
 {
-    return b.data[file] | (b.data[file + 1] << 8);
+    return Reader::le16(b.data.data() + file);
 }
 
 // The instructions just before `addr` in the same segment, nearest
@@ -573,21 +574,20 @@ std::vector<Past> backward(const Binary& b, csh handle, const Analyzer::Result& 
     auto it = r.code.find(addr);
     if (it == r.code.begin() || it == r.code.end())
         return out;
-    const auto probe = cs_malloc(handle);
+    const Disasm::Disassembler::InsnPtr probe{cs_malloc(handle)};
     uint64_t expected = addr;
     while (it != r.code.begin() && out.size() < max_insns) {
         --it;
         if (it->first + it->second.size != expected)
             break;
         expected = it->first;
-        if (!decode(b, handle, it->first, it->second.off, probe))
+        if (!decode(b, handle, it->first, it->second.off, probe.get()))
             break;
         Past p{it->second.off, probe->id, probe->size, probe->detail->x86.op_count, {}};
         for (int i = 0; i < p.op_count && i < 8; ++i)
             p.operands[i] = probe->detail->x86.operands[i];
         out.push_back(p);
     }
-    cs_free(probe, 1);
     std::ranges::reverse(out);
     return out;
 }
@@ -608,11 +608,11 @@ std::optional<uint16_t> establish_dgroup(const Binary& b, csh handle)
     std::array<std::optional<uint16_t>, 8> regs{};
     std::optional<uint16_t> ss;
     std::vector<std::optional<uint16_t>> stack;
-    const auto probe = cs_malloc(handle);
+    const Disasm::Disassembler::InsnPtr probe{cs_malloc(handle)};
     uint16_t off = b.entry_off;
     for (int n = 0; n < 128; ++n) {
         const auto at = b.to_file(b.entry_seg, off);
-        if (!at || !decode(b, handle, *at, off, probe))
+        if (!at || !decode(b, handle, *at, off, probe.get()))
             break;
         const cs_x86& x = probe->detail->x86;
         const uint64_t addr = *at;
@@ -657,7 +657,6 @@ std::optional<uint16_t> establish_dgroup(const Binary& b, csh handle)
             break;
         off += probe->size;
     }
-    cs_free(probe, 1);
     // A zero vote is the load segment itself, not DGROUP: large-model
     // startups load DS with per-module segments and the vote lands on
     // a relocated zero. Seeding slots from segment 0 is garbage.
@@ -958,7 +957,7 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     if (targets.empty() || (!checked && targets.size() < 2))
         return 0;
 
-    in.note = std::format("; jump table at {}, {} entries{}{}", b.addr_str(seg, table + idx.add),
+    in.note = std::format("; jump table at {}, {} entries{}{}", b.addr_str(seg, static_cast<uint16_t>(table + idx.add)),
                           targets.size(), checked ? "" : " (no range check, guessed)", assumed);
 
     // The table itself is data this instruction refers to
@@ -1060,7 +1059,7 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
     if (!to)
         return false;
 
-    in.note = std::format("; far pointer at {} -> {}", b.addr_str(seg, off),
+    in.note = std::format("; far pointer at {} -> {}", b.addr_str(seg, static_cast<uint16_t>(off)),
                           b.addr_str(target.seg, target.off));
 
     // The pointer itself is data this instruction refers to
@@ -1156,9 +1155,8 @@ bool follow_linear(const Binary& b, csh handle, Analyzer::Result& r, std::deque<
             r.strings.contains(*to))
             return false;
         if (!r.code.contains(*to)) {
-            const auto probe = cs_malloc(handle);
-            const bool ok = decode(b, handle, *to, target.off, probe);
-            cs_free(probe, 1);
+            const Disasm::Disassembler::InsnPtr probe{cs_malloc(handle)};
+            const bool ok = decode(b, handle, *to, target.off, probe.get());
             if (!ok)
                 return false;
         }
@@ -1302,9 +1300,8 @@ bool follow_near(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Lo
         // real data and needs no such guard.)
         reject = "rests on an assumed segment";
     else if (!r.code.contains(*to)) {
-        const auto probe = cs_malloc(handle);
-        const bool ok = decode(b, handle, *to, target_off, probe);
-        cs_free(probe, 1);
+        const Disasm::Disassembler::InsnPtr probe{cs_malloc(handle)};
+        const bool ok = decode(b, handle, *to, target_off, probe.get());
         if (!ok)
             reject = "does not decode as an instruction";
     }

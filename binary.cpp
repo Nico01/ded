@@ -307,7 +307,7 @@ void Binary::relocate()
     std::memcpy(relocations.data(), &data[header.reloc_table_offset], rsize);
 
     for (const auto& x : relocations) {
-        const uint64_t file = image + (x.segment << 4) + x.offset;
+        const uint64_t file = image + (static_cast<uint64_t>(x.segment) << 4) + x.offset;
 
         if (file + 2 <= fsize())
             reloc.insert(file);

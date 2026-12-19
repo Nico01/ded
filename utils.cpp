@@ -78,28 +78,36 @@ void hexdump(const Binary& b, std::span<const uint8_t> data, uint16_t seg, uint3
     const size_t size = data.size();
     const size_t padded = size + (size % 16 ? 16 - size % 16 : 0);
 
-    for (size_t i = 0; i < padded; ++i) {
-        if (i % 16 == 0) {
-            mark_line({file_off + i, LineInfo::Data});
-            out(";{}: ", b.addr_str(seg, off + i));
+    // One write per row: the row is built in a buffer instead of a
+    // std::format and fwrite per byte. mark_line still precedes the
+    // row, and the row's single newline registers one LineInfo.
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string row;
+    row.reserve(96);
+    for (size_t i = 0; i < padded; i += 16) {
+        const size_t n = std::min<size_t>(16, size - i);
+        mark_line({file_off + i, LineInfo::Data});
+        row.clear();
+        row += ';';
+        row += b.addr_str(seg, static_cast<uint16_t>(off + i));
+        row += ": ";
+        for (size_t j = 0; j < 16; ++j) {
+            if (j < n) {
+                row += hex[data[i + j] >> 4];
+                row += hex[data[i + j] & 0xf];
+                row += ' ';
+            } else {
+                row += "   ";
+            }
         }
-
-        if (i < size)
-            out("{:02x} ", data[i]);
-        else
-            out("   ");
-
-        if (i % 16 == 15) {
-            out("| ");
-
-            for (const uint8_t c : data.subspan(i - 15, std::min<size_t>(16, size - (i - 15))))
-                out("{}", std::isprint(c) ? static_cast<char>(c) : '.');
-
-            for (size_t j = size; j <= i; ++j)
-                out(" ");
-
-            out(" |\n");
+        row += "| ";
+        for (size_t j = 0; j < n; ++j) {
+            const uint8_t c = data[i + j];
+            row += std::isprint(c) ? static_cast<char>(c) : '.';
         }
+        row.append(16 - n, ' ');
+        row += " |\n";
+        write_output(row, false);
     }
 }
 

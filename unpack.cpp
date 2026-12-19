@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "unpack.h"
+#include "reader.h"
 
 namespace {
 
@@ -17,9 +18,8 @@ constexpr size_t max_image = 16u << 20; // sanity cap, DOS programs are smaller
 
 uint16_t rd16(const std::vector<uint8_t>& d, size_t pos)
 {
-    if (pos + 2 > d.size())
-        fail("packed executable is truncated");
-    return static_cast<uint16_t>(d[pos] | (d[pos + 1] << 8));
+    return Reader::Checked<void (*)()>{
+        d, [] { fail("packed executable is truncated"); }}.u16(pos);
 }
 
 // Tag-bit reader shared by both formats: bits come from 16-bit little-endian

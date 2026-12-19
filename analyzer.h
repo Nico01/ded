@@ -12,7 +12,7 @@
 
 namespace Analyzer {
 
-enum class Address_type { Nccf, Start, Call, Jump, JmpX, Handler, Undef };
+enum class Address_type { Start, Call, Jump, JmpX, Handler, Undef };
 
 // Addresses are kept twice: as an offset in the file, which is unique and is
 // the key of every map, and as the segment:offset the code runs at.

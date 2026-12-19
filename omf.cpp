@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "omf.h"
+#include "reader.h"
 
 namespace {
 
@@ -30,36 +31,13 @@ bool printable(const std::string& s)
 
 // One record's contents, with a cursor. All reads are bounds-checked
 // against the record end; running past it is a corrupt file.
-struct Cursor {
-    const uint8_t *p;
-    const uint8_t *end;
+struct Cursor : Reader::Cursor<void (*)()> {
+    Cursor(const uint8_t *p, const uint8_t *end)
+        : Reader::Cursor<void (*)()>{p, end,
+                                      [] { corrupt("record is truncated"); }}
+    {
+    }
 
-    [[nodiscard]] bool done() const { return p >= end; }
-    [[nodiscard]] size_t left() const { return static_cast<size_t>(end - p); }
-
-    uint8_t u8()
-    {
-        if (left() < 1)
-            corrupt("record is truncated");
-        return *p++;
-    }
-    uint16_t u16()
-    {
-        if (left() < 2)
-            corrupt("record is truncated");
-        const uint16_t v = static_cast<uint16_t>(p[0] | (p[1] << 8));
-        p += 2;
-        return v;
-    }
-    uint32_t u32()
-    {
-        if (left() < 4)
-            corrupt("record is truncated");
-        const uint32_t v = p[0] | (p[1] << 8) | (p[2] << 16) |
-                           (static_cast<uint32_t>(p[3]) << 24);
-        p += 4;
-        return v;
-    }
     // Offset/length field: 2 bytes in an even record type, 4 in the odd
     uint32_t field(bool is32) { return is32 ? u32() : u16(); }
     // Index: 1 byte under 128, else 2 bytes with the top bit set

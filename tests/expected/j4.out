@@ -1,0 +1,11 @@
+; .start:
+0x000100:	 ff 16 08 01         	call  word ptr [data_0x000108] ; near pointer at 0x000108 is zero, not followed
+0x000104:	 ff e3               	jmp  bx
+
+; Data:
+;0x000106: ff 20                                           | .                |
+
+; data_0x000108 ~ xref: [ '0x000100, call pointer' ]
+;0x000108: 00 00                                           | ..               |
+;File j4.com	 Size 10 (0xa) bytes
+

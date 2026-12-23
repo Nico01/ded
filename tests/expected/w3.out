@@ -1,0 +1,26 @@
+; .start:
+0x000100:	 eb 0f               	jmp  loc_0x000111
+
+; Data:
+;0x000102: 44 41 54 41                                     | DATA             |
+
+
+; sub_0x000106 ~ xref: [ '0x000111, call' '0x000116, call' ]
+0x000106:	 b4 02               	mov  ah, 2
+0x000108:	 b2 78               	mov  dl, 0x78
+0x00010a:	 cd 21               	int  0x21 ; Character output
+0x00010c:	 c3                  	ret
+
+; Data:
+;0x00010d: 4d 4f 52 45                                     | MORE             |
+
+; loc_0x000111 ~ xref: [ '0x000100, jmp' ]
+0x000111:	 e8 f2 ff            	call  sub_0x000106
+0x000114:	 74 03               	je  loc_0x000119
+0x000116:	 e8 ed ff            	call  sub_0x000106
+
+; loc_0x000119 ~ xref: [ '0x000114, je' ]
+0x000119:	 cd 20               	int  0x20 ; exit()
+========
+;File w3.com	 Size 27 (0x1b) bytes
+

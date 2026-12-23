@@ -1,0 +1,16 @@
+; .start:
+0x000100:	 b4 02               	mov  ah, 2
+0x000102:	 b2 61               	mov  dl, 0x61
+0x000104:	 eb 02               	jmp  loc_0x000108
+
+; loc_0x000106 ~ xref: [ '0x000111, jmp' ]
+0x000106:	 b4 4c               	mov  ah, 0x4c
+
+; loc_0x000108 ~ xref: [ '0x000104, jmp' ]
+0x000108:	 cd 21               	int  0x21
+0x00010a:	 b4 09               	mov  ah, 9
+0x00010c:	 ba 00 00            	mov  dx, 0
+0x00010f:	 cd 21               	int  0x21 ; Display string
+0x000111:	 eb f3               	jmp  loc_0x000106
+;File w4.com	 Size 19 (0x13) bytes
+

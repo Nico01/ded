@@ -1,0 +1,6 @@
+; .start:
+0x000100:	 74 01               	je  0x103
+0x000102:	 b8 90 90            	mov  ax, 0x9090
+0x000105:	 c3                  	ret
+;File w7.com	 Size 6 (0x6) bytes
+

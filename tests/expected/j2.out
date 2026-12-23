@@ -1,0 +1,29 @@
+; .start:
+0x000100:	 83 fb 03            	cmp  bx, 3
+0x000103:	 73 08               	jae  loc_0x00010d
+0x000105:	 8d 36 0f 01         	lea  si, [data_0x00010f]
+0x000109:	 d1 e3               	shl  bx, 1
+0x00010b:	 ff 20               	jmp  word ptr [bx + si] ; jump table at 0x00010f, 3 entries (certain)
+
+; loc_0x00010d ~ xref: [ '0x000103, jae' ]
+0x00010d:	 cd 20               	int  0x20 ; exit()
+========
+
+; data_0x00010f ~ xref: [ '0x000105, lea address' '0x00010b, jmp table' ]
+
+; Data:
+;0x00010f: 15 01 18 01 1b 01                               | ......           |
+
+; loc_0x000115 ~ xref: [ '0x00010b, jmp' ]
+0x000115:	 b2 61               	mov  dl, 0x61
+0x000117:	 c3                  	ret
+
+; loc_0x000118 ~ xref: [ '0x00010b, jmp' ]
+0x000118:	 b2 62               	mov  dl, 0x62
+0x00011a:	 c3                  	ret
+
+; loc_0x00011b ~ xref: [ '0x00010b, jmp' ]
+0x00011b:	 b2 63               	mov  dl, 0x63
+0x00011d:	 c3                  	ret
+;File j2.com	 Size 30 (0x1e) bytes
+

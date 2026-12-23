@@ -26,6 +26,10 @@ ded-siggen: siggen.o omf.o flirt.o
 
 -include *.d
 
-.PHONY: clean
+.PHONY: clean test
 clean:
 	rm -f *.o *.d ded ded-siggen
+	rm -rf tests/build
+
+test: ded
+	sh tests/run.sh ded

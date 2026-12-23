@@ -172,7 +172,7 @@ bool is_exit(const cs_insn& insn, uint8_t ah);
 
 // File offset a direct branch or call goes to, when it lands inside the file.
 // Nothing for other instructions, indirect branches and targets outside.
-std::optional<uint64_t> direct_target(csh handle, const Binary& b, const cs_insn& insn,
+std::optional<uint64_t> direct_target(const Binary& b, const cs_insn& insn,
                                       uint16_t seg);
 
 } // Analyzer

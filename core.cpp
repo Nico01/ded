@@ -385,7 +385,7 @@ void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Re
         const uint8_t *code = &b.data[address];
         size_t size = b.fsize() - address;
 
-        if (Disasm::decode(d.handle, code, size, addr, insn.get())) {
+        if (d.decode(code, size, addr, insn.get())) {
             std::string operand;
 
             // A call to an unresolved OMF external holds only the addend:
@@ -401,15 +401,15 @@ void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Re
                 std::optional<uint64_t> target;
                 if (att_syntax) {
                     const auto intel = d.make_insn();
-                    d.set_syntax(CS_OPT_SYNTAX_INTEL);
+                    d.set_syntax(Disasm::Syntax::Intel);
                     uint64_t a2 = in.off;
                     const uint8_t *c2 = &b.data[address];
                     size_t s2 = b.fsize() - address;
-                    if (Disasm::decode(d.handle, c2, s2, a2, intel.get()))
-                        target = Analyzer::direct_target(d.handle, b, *intel, in.seg);
-                    d.set_syntax(CS_OPT_SYNTAX_ATT);
+                    if (d.decode(c2, s2, a2, intel.get()))
+                        target = Analyzer::direct_target(b, *intel, in.seg);
+                    d.set_syntax(Disasm::Syntax::Att);
                 } else {
-                    target = Analyzer::direct_target(d.handle, b, *insn, in.seg);
+                    target = Analyzer::direct_target(b, *insn, in.seg);
                 }
                 if (target) {
                 // Only name a target an instruction actually starts at: one
@@ -459,7 +459,7 @@ void ls_disasm(const Binary& b, const Disasm::Disassembler& d,
                 uint64_t addr = file - s.image_off;
                 const uint8_t *code = &b.data[file];
                 size_t size = end - file;
-                if (!Disasm::decode(d.handle, code, size, addr, insn.get()))
+                if (!d.decode(code, size, addr, insn.get()))
                     break;
                 print_insn(*insn, b.addr_str(s.seg_value,
                                              static_cast<uint16_t>(file - s.image_off)),
@@ -489,7 +489,7 @@ void ls_disasm(const Binary& b, const Disasm::Disassembler& d,
         // bytes left in the file and in the segment
         size_t size = std::min<size_t>(b.fsize() - file, 0x10000 - off);
 
-        if (!Disasm::decode(d.handle, code, size, addr, insn.get()))
+        if (!d.decode(code, size, addr, insn.get()))
             break;
 
         print_insn(*insn, b.addr_str(static_cast<uint16_t>(seg), static_cast<uint16_t>(off)),

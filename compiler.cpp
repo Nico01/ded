@@ -67,12 +67,9 @@ struct Tok {
     int size = 0;
 };
 
-std::string reg_name(csh handle, unsigned r)
+std::string reg_name(const Disasm::Disassembler& d, unsigned r)
 {
-    if (!r)
-        return {};
-    const char *n = cs_reg_name(handle, r);
-    return n ? n : "?";
+    return d.reg_name(r);
 }
 
 // Decode linearly from seg:off, at most `limit` bytes or `count`
@@ -92,7 +89,7 @@ std::vector<Tok> decode_from(const Binary& b, const Disasm::Disassembler& d,
         size_t size = b.fsize() - *file;
         if (!b.segmented())
             size = std::min<size_t>(size, 0x10000 - off);
-        if (!Disasm::decode(d.handle, code, size, addr, insn.get()))
+        if (!d.decode(code, size, addr, insn.get()))
             break;
 
         Tok t;
@@ -109,7 +106,7 @@ std::vector<Tok> decode_from(const Binary& b, const Disasm::Disassembler& d,
             op.size = o.size;
             if (o.type == X86_OP_REG) {
                 op.reg = o.reg;
-                op.reg_name = reg_name(d.handle, o.reg);
+                op.reg_name = reg_name(d, o.reg);
             }
             else if (o.type == X86_OP_IMM)
                 op.imm = o.imm;
@@ -117,9 +114,9 @@ std::vector<Tok> decode_from(const Binary& b, const Disasm::Disassembler& d,
                 op.seg = o.mem.segment;
                 op.base = o.mem.base;
                 op.index = o.mem.index;
-                op.seg_name = reg_name(d.handle, o.mem.segment);
-                op.base_name = reg_name(d.handle, o.mem.base);
-                op.index_name = reg_name(d.handle, o.mem.index);
+                op.seg_name = reg_name(d, o.mem.segment);
+                op.base_name = reg_name(d, o.mem.base);
+                op.index_name = reg_name(d, o.mem.index);
                 op.scale = o.mem.scale;
                 op.disp = o.mem.disp;
             }

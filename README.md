@@ -204,6 +204,10 @@ Options:
     -v    verbose mode: if -r display the list of addresses found
     -e    specifies an entry point
     -s    specifies instructions syntax (att, intel, masm) - default is 'intel'
+    --disasm NAME
+          disassembler backend: capstone (default) or zydis.
+          Zydis is optional at build time (make ZYDIS=1);
+          asking for it in a build without it is an error.
     -f    input file
     --sig FILE
           library function signature database (repeatable, implies -r)
@@ -226,6 +230,14 @@ Note:
 #### Dependencies
 * [Capstone Engine](http://www.capstone-engine.org) >= 4.0
 * A C++26 compiler (GCC 14+ or Clang 23+)
+* Optional: [Zydis](https://github.com/zyantific/zydis) (`libzydis-dev`),
+  for the alternative disassembler backend. Build with `make ZYDIS=1`
+  (the GUI: `cmake -S gui -B build-gui -DDED_ZYDIS=ON`), then select
+  it with `--disasm zydis` or the GUI's Disasm: selector. Without it
+  ded builds and runs as before, and `--disasm zydis` is an error.
+  The analysis is the same either way; what can differ is what the
+  libraries themselves decide -- which byte sequences decode, and
+  the exact mnemonic/operand text in each syntax.
 
 #### Graphical interface (optional)
 

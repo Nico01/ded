@@ -8,6 +8,7 @@
 struct Options {
     std::string filename;
     std::string syntax_name;
+    std::string disasm_name = "capstone"; // --disasm capstone|zydis
     bool mz = false;
     bool recursive = false;
     bool hdr = false;

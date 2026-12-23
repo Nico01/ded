@@ -295,9 +295,9 @@ int CfgView::build(const Session& session, uint64_t function_off, uint64_t funct
         size_t size = bin.fsize() - off;
         Decoded d;
         d.size = in.size;
-        if (Disasm::decode(session.disassembler().handle, code, size, addr, insn.get())) {
+        if (session.disassembler().decode(code, size, addr, insn.get())) {
             d.text = QString("%1 %2").arg(insn->mnemonic, insn->op_str).trimmed();
-            d.target = Analyzer::direct_target(session.disassembler().handle, bin,
+            d.target = Analyzer::direct_target(bin,
                                                *insn, in.seg);
             // A call to an unresolved external holds only the addend
             for (uint64_t i = off + 1; i < off + in.size; ++i)
@@ -306,12 +306,10 @@ int CfgView::build(const Session& session, uint64_t function_off, uint64_t funct
             if (d.target && !session.name_at(*d.target).isEmpty())
                 d.text = QString("%1 %2").arg(insn->mnemonic,
                                               session.name_at(*d.target));
-            d.conditional = cs_insn_group(session.disassembler().handle, insn.get(),
-                                          CS_GRP_JUMP) &&
+            d.conditional = Disasm::in_group(*insn, CS_GRP_JUMP) &&
                             insn->id != X86_INS_JMP;
             d.unconditional = insn->id == X86_INS_JMP;
-            d.returns = cs_insn_group(session.disassembler().handle, insn.get(),
-                                      CS_GRP_RET) ||
+            d.returns = Disasm::in_group(*insn, CS_GRP_RET) ||
                         in.exit;
         }
         decoded[off] = d;

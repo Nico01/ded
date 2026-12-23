@@ -19,6 +19,7 @@
 #include <QMimeData>
 #include <QRegularExpression>
 #include <QShortcut>
+#include <QStandardItemModel>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTextBlock>
@@ -146,6 +147,19 @@ void MainWindow::build_ui()
     syntax_ = new QComboBox;
     syntax_->addItems({"intel", "masm", "att"});
     toolbar->addWidget(syntax_);
+    toolbar->addWidget(new QLabel(" Disasm: "));
+    disasm_ = new QComboBox;
+    disasm_->addItems({"capstone", "zydis"});
+    if (!Disasm::zydis_available()) {
+        // Still listed, so the choice is discoverable, but not
+        // selectable in a build without the library.
+        auto *model = qobject_cast<QStandardItemModel *>(disasm_->model());
+        if (model && model->item(1))
+            model->item(1)->setEnabled(false);
+        disasm_->setToolTip("Zydis support is not compiled in "
+                            "(CMake -DDED_ZYDIS=ON)");
+    }
+    toolbar->addWidget(disasm_);
     recursive_ = new QCheckBox("Recursive");
     recursive_->setChecked(true);
     toolbar->addWidget(recursive_);
@@ -286,6 +300,11 @@ void MainWindow::build_ui()
         if (at != no_offset)
             navigate_to_offset(at, false);
     });
+    connect(disasm_, &QComboBox::currentTextChanged, this,
+            [this](const QString& disasm) {
+                options_.disasm = disasm;
+                reload(); // the backend decodes everything: re-analyse
+            });
     connect(recursive_, &QCheckBox::toggled, this, [this](bool on) {
         options_.recursive = on;
         reload();
@@ -440,6 +459,7 @@ bool MainWindow::open_file(const QString& path, bool quiet)
     QString error;
     const GuiOptions before = options_;
     options_.syntax = syntax_->currentText();
+    options_.disasm = disasm_->currentText();
     if (!session_.load(path, options_, error)) {
         // The previous session is still on screen, so the controls
         // must go back to describing it: a failed reload (a toggled
@@ -476,9 +496,11 @@ void MainWindow::sync_controls()
     const QSignalBlocker block_recursive(recursive_);
     const QSignalBlocker block_unpack(no_unpack_);
     const QSignalBlocker block_syntax(syntax_);
+    const QSignalBlocker block_disasm(disasm_);
     recursive_->setChecked(options_.recursive);
     no_unpack_->setChecked(options_.no_unpack);
     syntax_->setCurrentText(options_.syntax);
+    disasm_->setCurrentText(options_.disasm);
 }
 
 void MainWindow::drop_invalid_databases()

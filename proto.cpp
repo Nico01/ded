@@ -586,7 +586,7 @@ bool decode_all(const Binary& b, const Disasm::Disassembler& d, const Analyzer::
         const uint8_t *code = &b.data[addr];
         size_t size = std::min<size_t>(b.fsize() - addr, 0x10000 - in.off);
         uint64_t at = in.off;
-        if (!Disasm::decode(d.handle, code, size, at, insn.get()))
+        if (!d.decode(code, size, at, insn.get()))
             return false;
         Decoded dec{addr, in.seg, in.off, in.size, insn->id, insn->mnemonic, {}};
         for (int i = 0; i < insn->detail->x86.op_count; ++i)

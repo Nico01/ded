@@ -14,6 +14,7 @@ Options::Options(int argc, char *argv[])
         {"sig", required_argument, nullptr, 'S'},
         {"proto", required_argument, nullptr, 'P'},
         {"annot", required_argument, nullptr, 'A'},
+        {"disasm", required_argument, nullptr, 'D'},
         {nullptr, 0, nullptr, 0},
     };
 
@@ -61,6 +62,9 @@ Options::Options(int argc, char *argv[])
             annot_files.emplace_back(optarg);
             recursive = true; // user annotations need the analysis
             break;
+        case 'D':
+            disasm_name = optarg;
+            break;
         default:
             usage(argv[0]);
         }
@@ -78,6 +82,10 @@ Options::Options(int argc, char *argv[])
         "\n\t-v    verbose mode: if -r display the list of addresses found\n"
         "\n\t-e    specifies an entry point (offset in the file, hex)\n\n"
         "\n\t-s    specifies instructions syntax (att, intel, masm) - default is 'intel'\n\n"
+        "\t--disasm NAME\n"
+        "\t      disassembler backend: capstone (default) or zydis.\n"
+        "\t      Zydis is optional at build time (make ZYDIS=1);\n"
+        "\t      asking for it in a build without it is an error.\n\n"
         "\n\t-f    input file\n"
         "\t--sig FILE\n"
         "\t      library function signature database (repeatable, implies -r):\n"

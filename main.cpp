@@ -1,11 +1,11 @@
 // DOS Executable Disassembler
 
-#include <array>
 #include <cstdlib>
+#include <format>
+#include <optional>
 #include <ranges>
 #include <stdexcept>
 #include <string_view>
-#include <utility>
 
 #include "binary.h"
 #include "core.h"
@@ -16,32 +16,25 @@
 
 namespace {
 
-cs_opt_value str_to_opt(std::string_view s)
-{
-    static constexpr std::array<std::pair<std::string_view, cs_opt_value>, 3> syntaxes{{
-        {"intel", CS_OPT_SYNTAX_INTEL},
-        {"att", CS_OPT_SYNTAX_ATT},
-        {"masm", CS_OPT_SYNTAX_MASM},
-    }};
-
-    for (const auto& [name, value] : syntaxes)
-        if (s == name)
-            return value;
-
-    return CS_OPT_SYNTAX_INTEL;
-}
-
 // The CLI adapter over Pipeline::run: database load reports and
 // annotation warnings to stderr as they happen, the listing in the
 // requested syntax, statistics when verbose. The pipeline itself
 // (pipeline.h) is shared with the GUI.
 void disasm(const Options& o, const Binary& b)
 {
-    const Disasm::Disassembler d;
+    const std::optional<Disasm::Backend> backend =
+        Disasm::parse_backend(o.disasm_name);
+    if (!backend)
+        throw std::runtime_error{
+            std::format("ERROR: unknown disassembler '{}' "
+                        "(--disasm capstone|zydis)",
+                        o.disasm_name)};
+    const Disasm::Disassembler d{*backend};
 
     if (!o.recursive) {
         if (o.syntax)
-            d.set_syntax(str_to_opt(o.syntax_name));
+            d.set_syntax(Disasm::parse_syntax(o.syntax_name)
+                         .value_or(Disasm::Syntax::Intel));
         ls_disasm(b, d);
         return;
     }
@@ -58,7 +51,8 @@ void disasm(const Options& o, const Binary& b)
             "written for";
     config.print_listing = true;
     if (o.syntax)
-        config.listing_syntax = str_to_opt(o.syntax_name);
+        config.listing_syntax =
+            Disasm::parse_syntax(o.syntax_name).value_or(Disasm::Syntax::Intel);
     config.att_syntax = o.syntax && o.syntax_name == "att";
 
     config.on_signatures = [](const Flirt::Database& db) {

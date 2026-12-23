@@ -84,7 +84,7 @@ struct Config {
     // which the analysis does not expect. Syntax is a printing
     // choice, applied only here, after the analysis.
     bool print_listing = false;
-    std::optional<cs_opt_value> listing_syntax;
+    std::optional<Disasm::Syntax> listing_syntax;
     bool att_syntax = false; // rt_print's AT&T operand handling
     // When set and the listing is printed here, filled with one
     // LineInfo per printed line (lineinfo.h). The CLI leaves it

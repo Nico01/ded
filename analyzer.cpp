@@ -21,11 +21,11 @@ struct Flow {
     bool ret;
 };
 
-Flow get_flow(csh handle, const cs_insn *insn)
+Flow get_flow(const cs_insn *insn)
 {
     Flow f;
 
-    f.call = cs_insn_group(handle, insn, CS_GRP_CALL);
+    f.call = Disasm::in_group(*insn, CS_GRP_CALL);
     f.uncond = (insn->id == X86_INS_JMP || insn->id == X86_INS_LJMP);
 
     switch (insn->id) {
@@ -37,11 +37,11 @@ Flow get_flow(csh handle, const cs_insn *insn)
         f.branch = true;
         break;
     default:
-        f.branch = f.uncond || cs_insn_group(handle, insn, CS_GRP_JUMP);
+        f.branch = f.uncond || Disasm::in_group(*insn, CS_GRP_JUMP);
         break;
     }
 
-    f.ret = cs_insn_group(handle, insn, CS_GRP_RET) || cs_insn_group(handle, insn, CS_GRP_IRET);
+    f.ret = Disasm::in_group(*insn, CS_GRP_RET) || Disasm::in_group(*insn, CS_GRP_IRET);
 
     return f;
 }
@@ -107,14 +107,14 @@ const std::string *omf_extern_in(const Binary& b, uint64_t addr, size_t size)
     return nullptr;
 }
 
-void add_label(Analyzer::Result& r, csh handle, const cs_insn& insn, uint64_t from, uint16_t seg, Loc target,
+void add_label(Analyzer::Result& r, const Disasm::Disassembler& d, const cs_insn& insn, uint64_t from, uint16_t seg, Loc target,
                uint64_t file, Analyzer::Address_type type)
 {
     auto [it, ok] = r.labels.try_emplace(
         file, Analyzer::Address{.value = file, .seg = target.seg, .off = target.off, .type = type, .name = {}, .library = {}, .sig_candidates = {}, .inferred_proto = {}, .inferred_evidence = {}, .user_name = {}, .user_code = false});
 
     it->second.xref.push_back(
-        Analyzer::XRef{from, seg, static_cast<uint16_t>(insn.address), insn.id, cs_insn_name(handle, insn.id)});
+        Analyzer::XRef{from, seg, static_cast<uint16_t>(insn.address), insn.id, d.insn_name(insn)});
 
     // An address reached by a call is a function, whatever else jumps to it
     if (!ok && type == Analyzer::Address_type::Call && it->second.type != Analyzer::Address_type::Start)
@@ -123,13 +123,13 @@ void add_label(Analyzer::Result& r, csh handle, const cs_insn& insn, uint64_t fr
 
 // Decode the single instruction at file offset `file`, running at offset `off`
 // of its segment. An instruction cannot run past the end of the segment.
-bool decode(const Binary& b, csh handle, uint64_t file, uint16_t off, cs_insn *insn)
+bool decode(const Binary& b, const Disasm::Disassembler& d, uint64_t file, uint16_t off, cs_insn *insn)
 {
     const uint8_t *code = &b.data[file];
     size_t size = std::min<size_t>(b.fsize() - file, 0x10000 - off);
     uint64_t addr = off;
 
-    return Disasm::decode(handle, code, size, addr, insn) && insn->id != 0; // id 0: SKIPDATA
+    return d.decode(code, size, addr, insn) && insn->id != 0; // id 0: SKIPDATA
 }
 
 // Follow the control flow from every address in the work list. Each
@@ -138,7 +138,6 @@ void explore(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r
              std::vector<uint8_t>& owned, std::deque<Loc>& work,
              const Annot::Resolved *annot = nullptr)
 {
-    const csh handle = d.handle;
     const auto insn = d.make_insn();
 
     while (!work.empty()) {
@@ -163,7 +162,7 @@ void explore(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r
             if (annot && annot->is_data(addr))
                 break;
 
-            if (!decode(b, handle, addr, loc.off, insn.get())) {
+            if (!decode(b, d, addr, loc.off, insn.get())) {
                 ++r.invalid;
                 break;
             }
@@ -190,7 +189,7 @@ void explore(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r
             bool is_int = (insn->id == X86_INS_INT);
             uint8_t ah = reg.ah_value();
             bool exit = Analyzer::is_exit(*insn, ah);
-            const Flow f = get_flow(handle, insn.get());
+            const Flow f = get_flow(insn.get());
 
             r.code.emplace(addr, Analyzer::Insn { loc.seg, loc.off, insn->size, static_cast<uint8_t>(is_int ? ah : 0xff), exit, std::string() });
             r.segs.insert(loc.seg);
@@ -210,7 +209,7 @@ void explore(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r
                                                       : f.uncond ? Analyzer::Address_type::Jump
                                                                  : Analyzer::Address_type::JmpX;
 
-                    add_label(r, handle, *insn, addr, loc.seg, target->first, target->second, type);
+                    add_label(r, d, *insn, addr, loc.seg, target->first, target->second, type);
                     work.push_back(target->first);
                 }
                 // An indirect branch is left to annotate(), which knows what
@@ -567,21 +566,21 @@ uint16_t read16(const Binary& b, uint64_t file)
 // everything at a label, which is exactly where a dispatch branch
 // sits; the idioms that set it up (linear search, repne scasb) are
 // recognised from this instead.
-std::vector<Past> backward(const Binary& b, csh handle, const Analyzer::Result& r,
+std::vector<Past> backward(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Result& r,
                            uint64_t addr, size_t max_insns)
 {
     std::vector<Past> out;
     auto it = r.code.find(addr);
     if (it == r.code.begin() || it == r.code.end())
         return out;
-    const Disasm::Disassembler::InsnPtr probe{cs_malloc(handle)};
+    const auto probe = d.make_insn();
     uint64_t expected = addr;
     while (it != r.code.begin() && out.size() < max_insns) {
         --it;
         if (it->first + it->second.size != expected)
             break;
         expected = it->first;
-        if (!decode(b, handle, it->first, it->second.off, probe.get()))
+        if (!decode(b, d, it->first, it->second.off, probe.get()))
             break;
         Past p{it->second.off, probe->id, probe->size, probe->detail->x86.op_count, {}};
         for (int i = 0; i < p.op_count && i < 8; ++i)
@@ -598,7 +597,7 @@ std::vector<Past> backward(const Binary& b, csh handle, const Analyzer::Result& 
 // with the word relocated). NE/OMF have it in the header instead.
 // With DS unknown at a reference, DGROUP is the assumption that makes
 // near slots and dispatch tables readable; the code segment is not.
-std::optional<uint16_t> establish_dgroup(const Binary& b, csh handle)
+std::optional<uint16_t> establish_dgroup(const Binary& b, const Disasm::Disassembler& d)
 {
     if (const auto seg = b.data_seg())
         return seg;
@@ -608,11 +607,11 @@ std::optional<uint16_t> establish_dgroup(const Binary& b, csh handle)
     std::array<std::optional<uint16_t>, 8> regs{};
     std::optional<uint16_t> ss;
     std::vector<std::optional<uint16_t>> stack;
-    const Disasm::Disassembler::InsnPtr probe{cs_malloc(handle)};
+    const auto probe = d.make_insn();
     uint16_t off = b.entry_off;
     for (int n = 0; n < 128; ++n) {
         const auto at = b.to_file(b.entry_seg, off);
-        if (!at || !decode(b, handle, *at, off, probe.get()))
+        if (!at || !decode(b, d, *at, off, probe.get()))
             break;
         const cs_x86& x = probe->detail->x86;
         const uint64_t addr = *at;
@@ -790,7 +789,7 @@ Seg_res data_segment(const Binary& b, unsigned int override_reg, const Values& v
 // Follow an indirect branch through a jump table. Returns the entries added.
 uint16_t read16(const Binary& b, uint64_t file);
 
-size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
+size_t follow_table(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r, std::deque<Loc>& work,
                     const cs_insn& insn, uint64_t addr, const Values& v, const std::vector<Past>& past,
                     Analyzer::Insn& in, std::optional<uint16_t> try_seg = std::nullopt,
                     const Annot::Resolved *annot = nullptr)
@@ -898,7 +897,7 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
         // the block tracking forgot it: a cmp/jae range check, or the
         // printf dispatch shape `mov cx, N / repne scasb` whose count
         // becomes the index
-        const std::vector<Past> before = backward(b, handle, r, addr, 24);
+        const std::vector<Past> before = backward(b, d, r, addr, 24);
         count = table_size(before, scaled, idx.src);
         for (size_t i = 0; count == 0 && i < before.size(); ++i) {
             if (before[i].id != X86_INS_SCASB)
@@ -963,7 +962,7 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
     // The table itself is data this instruction refers to
     add_data_ref(r, file, seg, static_cast<uint16_t>(table + idx.add),
                  Analyzer::DataXRef{addr, in.seg, in.off,
-                                    std::string(cs_insn_name(handle, insn.id)) +
+                                    std::string(d.insn_name(insn)) +
                                         (checked ? "" : " guessed"),
                                     Analyzer::Data_ref::Table, assumed[0] != '\0'});
     if ((static_cast<uint32_t>(m.disp) & 0xffff) == ((table + idx.add) & 0xffff))
@@ -973,7 +972,7 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
                                 ? Analyzer::Address_type::Call : Analyzer::Address_type::Jump;
 
     for (auto& [target, to] : targets) {
-        add_label(r, handle, insn, addr, in.seg, target, to, type);
+        add_label(r, d, insn, addr, in.seg, target, to, type);
         work.push_back(target);
     }
 
@@ -992,7 +991,7 @@ size_t follow_table(const Binary& b, csh handle, Analyzer::Result& r, std::deque
 // A far branch or call through a pointer in the data: `lcall [ptr]`, or
 // `call dword ptr [bx]` with bx known. The segment word is relocated, which
 // is what makes the pointer recognisable.
-bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
+bool follow_far(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r, std::deque<Loc>& work,
                 const cs_insn& insn, uint64_t addr, const Values& v, Analyzer::Insn& in,
                 const Annot::Resolved *annot = nullptr)
 {
@@ -1064,12 +1063,12 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
 
     // The pointer itself is data this instruction refers to
     add_data_ref(r, file, seg, static_cast<uint16_t>(off),
-                 Analyzer::DataXRef{addr, in.seg, in.off, cs_insn_name(handle, insn.id),
+                 Analyzer::DataXRef{addr, in.seg, in.off, d.insn_name(insn),
                                     Analyzer::Data_ref::Pointer, assumed});
     if (base < 0 && index < 0)
         add_operand_label(r, addr, 0, static_cast<uint16_t>(m.disp), file);
 
-    add_label(r, handle, insn, addr, in.seg, target, *to,
+    add_label(r, d, insn, addr, in.seg, target, *to,
               insn.id == X86_INS_LCALL ? Analyzer::Address_type::Call : Analyzer::Address_type::Jump);
     work.push_back(target);
 
@@ -1084,7 +1083,7 @@ bool follow_far(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc
 // value at the branch is one of N known slots, so every target is
 // static. Recognised from the instructions before the branch, since
 // the block tracking forgets the setup at the loop label.
-bool follow_linear(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
+bool follow_linear(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r, std::deque<Loc>& work,
                    const cs_insn& insn, uint64_t addr, const Values& v, Analyzer::Insn& in,
                    const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup,
                    const Annot::Resolved *annot = nullptr)
@@ -1119,7 +1118,7 @@ bool follow_linear(const Binary& b, csh handle, Analyzer::Result& r, std::deque<
     uint16_t step = 0;
     size_t count = 0;
     bool looped = false;
-    for (const Past& p : backward(b, handle, r, addr, 16)) {
+    for (const Past& p : backward(b, d, r, addr, 16)) {
         uint16_t imm;
         if (p.id == X86_INS_MOV && p.op_count == 2 && p.operands[0].type == X86_OP_REG &&
             reg_index(p.operands[0].reg) == base && imm_value(p.operands[1], imm))
@@ -1155,8 +1154,8 @@ bool follow_linear(const Binary& b, csh handle, Analyzer::Result& r, std::deque<
             r.strings.contains(*to))
             return false;
         if (!r.code.contains(*to)) {
-            const Disasm::Disassembler::InsnPtr probe{cs_malloc(handle)};
-            const bool ok = decode(b, handle, *to, target.off, probe.get());
+            const auto probe = d.make_insn();
+            const bool ok = decode(b, d, *to, target.off, probe.get());
             if (!ok)
                 return false;
         }
@@ -1169,12 +1168,12 @@ bool follow_linear(const Binary& b, csh handle, Analyzer::Result& r, std::deque<
                           b.addr_str(seg, static_cast<uint16_t>(*table_base + m.disp)),
                           targets.size());
     add_data_ref(r, first_slot, seg, static_cast<uint16_t>(*table_base + m.disp),
-                 Analyzer::DataXRef{addr, in.seg, in.off, cs_insn_name(handle, insn.id),
+                 Analyzer::DataXRef{addr, in.seg, in.off, d.insn_name(insn),
                                     Analyzer::Data_ref::Table, assumed});
     r.near_res.push_back(Analyzer::Near_resolution{addr, first_slot, targets.size() * 2,
                                                    assumed});
     for (auto& [target, to] : targets) {
-        add_label(r, handle, insn, addr, in.seg, target, to,
+        add_label(r, d, insn, addr, in.seg, target, to,
                   insn.id == X86_INS_CALL ? Analyzer::Address_type::Call
                                           : Analyzer::Address_type::Jump);
         work.push_back(target);
@@ -1193,7 +1192,7 @@ bool follow_linear(const Binary& b, csh handle, Analyzer::Result& r, std::deque<
 // or in the middle of a decoded instruction, or bytes that do not
 // decode are reported and not seeded. Whether the slot is ever written
 // (certain vs probable) is graded later, in grade_near().
-bool follow_near(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Loc>& work,
+bool follow_near(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& r, std::deque<Loc>& work,
                  const cs_insn& insn, uint64_t addr, const Values& v, Analyzer::Insn& in,
                  const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup,
                  const Annot::Resolved *annot = nullptr)
@@ -1218,7 +1217,7 @@ bool follow_near(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Lo
         if (reg < 0 || !v.r[reg].known || v.r[reg].segment)
             return false;
         target_off = v.r[reg].value;
-        via = std::format("register {}", cs_reg_name(handle, x.operands[0].reg));
+        via = std::format("register {}", d.reg_name(x.operands[0].reg).c_str());
     } else if (x.operands[0].type == X86_OP_MEM && x.operands[0].size == 2) {
         const x86_op_mem& m = x.operands[0].mem;
         const int base = reg_index(m.base);
@@ -1300,8 +1299,8 @@ bool follow_near(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Lo
         // real data and needs no such guard.)
         reject = "rests on an assumed segment";
     else if (!r.code.contains(*to)) {
-        const Disasm::Disassembler::InsnPtr probe{cs_malloc(handle)};
-        const bool ok = decode(b, handle, *to, target_off, probe.get());
+        const auto probe = d.make_insn();
+        const bool ok = decode(b, d, *to, target_off, probe.get());
         if (!ok)
             reject = "does not decode as an instruction";
     }
@@ -1322,7 +1321,7 @@ bool follow_near(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Lo
 
     if (slot_file) {
         add_data_ref(r, *slot_file, slot_seg, slot_off,
-                     Analyzer::DataXRef{addr, in.seg, in.off, cs_insn_name(handle, insn.id),
+                     Analyzer::DataXRef{addr, in.seg, in.off, d.insn_name(insn),
                                         Analyzer::Data_ref::Pointer, assumed});
         if (direct)
             add_operand_label(r, addr, 0,
@@ -1333,7 +1332,7 @@ bool follow_near(const Binary& b, csh handle, Analyzer::Result& r, std::deque<Lo
         r.near_res.push_back(Analyzer::Near_resolution{addr, 0, 0, false});
     }
 
-    add_label(r, handle, insn, addr, in.seg, target, *to,
+    add_label(r, d, insn, addr, in.seg, target, *to,
               is_call ? Analyzer::Address_type::Call : Analyzer::Address_type::Jump);
     work.push_back(target);
     return true;
@@ -1481,7 +1480,6 @@ bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& 
               const std::vector<uint8_t>& owned, std::optional<uint16_t> dgroup,
               const Annot::Resolved *annot = nullptr)
 {
-    const csh handle = d.handle;
     const auto insn = d.make_insn();
 
     Registers reg {};
@@ -1509,13 +1507,13 @@ bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& 
             past.clear();
         }
 
-        if (!decode(b, handle, addr, in.off, insn.get()))
+        if (!decode(b, d, addr, in.off, insn.get()))
             continue;
 
         reg.set_reg(*insn);
         track(values, *insn, addr, b, in.seg);
 
-        const Flow f = get_flow(handle, insn.get());
+        const Flow f = get_flow(insn.get());
 
         if (insn->id == X86_INS_INT) {
             uint8_t ah = reg.ah_value();
@@ -1547,11 +1545,11 @@ bool annotate(const Binary& b, const Disasm::Disassembler& d, Analyzer::Result& 
 
                 auto resolve = [&](const Values& vals, const std::vector<Past>& hist) {
                     return (dgroup && !vals.ds.known &&
-                            follow_table(b, handle, r, work, *insn, addr, vals, hist, in, dgroup, annot) > 0) ||
-                           follow_table(b, handle, r, work, *insn, addr, vals, hist, in, std::nullopt, annot) > 0 ||
-                           follow_far(b, handle, r, work, *insn, addr, vals, in, annot) ||
-                           follow_linear(b, handle, r, work, *insn, addr, vals, in, owned, dgroup, annot) ||
-                           follow_near(b, handle, r, work, *insn, addr, vals, in, owned, dgroup, annot);
+                            follow_table(b, d, r, work, *insn, addr, vals, hist, in, dgroup, annot) > 0) ||
+                           follow_table(b, d, r, work, *insn, addr, vals, hist, in, std::nullopt, annot) > 0 ||
+                           follow_far(b, d, r, work, *insn, addr, vals, in, annot) ||
+                           follow_linear(b, d, r, work, *insn, addr, vals, in, owned, dgroup, annot) ||
+                           follow_near(b, d, r, work, *insn, addr, vals, in, owned, dgroup, annot);
                 };
                 if (in.note.empty() && resolve(values, past))
                     changed = true;
@@ -1680,7 +1678,6 @@ void collect_data_refs(const Binary& b, const Disasm::Disassembler& d, Analyzer:
             }
     }
 
-    const csh handle = d.handle;
     const auto insn = d.make_insn();
 
     Values values;
@@ -1691,14 +1688,14 @@ void collect_data_refs(const Binary& b, const Disasm::Disassembler& d, Analyzer:
         if (!falls || addr != expected || r.labels.contains(addr))
             values.clear();
 
-        if (!decode(b, handle, addr, in.off, insn.get())) {
+        if (!decode(b, d, addr, in.off, insn.get())) {
             falls = false;
             continue;
         }
 
         const Values before = values; // segment state at the instruction
         track(values, *insn, addr, b, in.seg);
-        const Flow f = get_flow(handle, insn.get());
+        const Flow f = get_flow(insn.get());
         const cs_x86& x = insn->detail->x86;
 
         // A fixup inside the instruction (NE import, OMF external) means
@@ -1757,7 +1754,7 @@ void collect_data_refs(const Binary& b, const Disasm::Disassembler& d, Analyzer:
 
                 const auto [target, suffix] = add_data_ref(
                     r, *at, sr.seg, static_cast<uint16_t>(off),
-                    Analyzer::DataXRef{addr, in.seg, in.off, cs_insn_name(handle, insn->id),
+                    Analyzer::DataXRef{addr, in.seg, in.off, d.insn_name(*insn),
                                        kind, sr.assumed});
                 if (direct)
                     add_operand_label(r, addr, i, static_cast<uint16_t>(m.disp), target, suffix);
@@ -1876,10 +1873,10 @@ void collect_data_refs(const Binary& b, const Disasm::Disassembler& d, Analyzer:
 
 } // namespace
 
-std::optional<uint64_t> Analyzer::direct_target(csh handle, const Binary& b, const cs_insn& insn,
+std::optional<uint64_t> Analyzer::direct_target(const Binary& b, const cs_insn& insn,
                                                 uint16_t seg)
 {
-    const Flow f = get_flow(handle, &insn);
+    const Flow f = get_flow(&insn);
 
     if (!f.call && !f.branch)
         return std::nullopt;
@@ -2019,7 +2016,7 @@ Analyzer::Result Analyzer::analyze(const Binary& b, const Disasm::Disassembler& 
         ++r.far_ptrs;
     }
 
-    const std::optional<uint16_t> dgroup = establish_dgroup(b, d.handle);
+    const std::optional<uint16_t> dgroup = establish_dgroup(b, d);
     do {
         explore(b, d, r, owned, work, annot);
     } while (annotate(b, d, r, work, owned, dgroup, annot));

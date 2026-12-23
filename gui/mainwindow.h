@@ -99,6 +99,7 @@ private:
     QWidget *find_bar_ = nullptr;
     QLineEdit *find_edit_ = nullptr;
     QComboBox *syntax_ = nullptr;
+    QComboBox *disasm_ = nullptr;
     QCheckBox *recursive_ = nullptr;
     QCheckBox *no_unpack_ = nullptr;
     QAction *back_action_ = nullptr;

@@ -37,13 +37,10 @@ QString capture(Fn&& fn)
     return QString::fromStdString(capture_bytes(fn));
 }
 
-cs_opt_value syntax_value(const QString& syntax)
+Disasm::Syntax syntax_value(const QString& syntax)
 {
-    if (syntax == "att")
-        return CS_OPT_SYNTAX_ATT;
-    if (syntax == "masm")
-        return CS_OPT_SYNTAX_MASM;
-    return CS_OPT_SYNTAX_INTEL;
+    return Disasm::parse_syntax(syntax.toStdString())
+        .value_or(Disasm::Syntax::Intel);
 }
 
 bool looks_like_mz(const QString& path)
@@ -97,7 +94,12 @@ bool Session::load(const QString& path, const GuiOptions& requested, QString& er
         std::unique_ptr<Binary> bin;
         QString header = capture([&] { bin = std::make_unique<Binary>(core_options); });
 
-        auto dis = std::make_unique<Disasm::Disassembler>();
+        const std::optional<Disasm::Backend> backend =
+            Disasm::parse_backend(options.disasm.toStdString());
+        if (!backend)
+            throw std::runtime_error{"unknown disassembler '" +
+                                     options.disasm.toStdString() + "'"};
+        auto dis = std::make_unique<Disasm::Disassembler>(*backend);
         std::optional<Analyzer::Result> result;
         QString stats;
 
@@ -317,10 +319,10 @@ void Session::print_listing(const QString& syntax)
                 ls_disasm(*bin_, *dis_, &lines);
         });
     } catch (...) {
-        dis_->set_syntax(CS_OPT_SYNTAX_INTEL);
+        dis_->set_syntax(Disasm::Syntax::Intel);
         throw;
     }
-    dis_->set_syntax(CS_OPT_SYNTAX_INTEL); // analysis/CFG decode in Intel
+    dis_->set_syntax(Disasm::Syntax::Intel); // analysis/CFG decode in Intel
     QString listing = QString::fromStdString(bytes);
     // The line map indexes the document by block number, and Qt
     // breaks a block not only at '\n' but also at a lone '\r' and
@@ -515,9 +517,9 @@ std::optional<uint64_t> Session::target_at_insn(uint64_t file_off,
     uint64_t addr = insn_it->second.off;
     const uint8_t *code = &bin_->data[file_off];
     size_t size = bin_->fsize() - file_off;
-    if (!Disasm::decode(dis_->handle, code, size, addr, insn.get()))
+    if (!dis_->decode(code, size, addr, insn.get()))
         return std::nullopt;
-    if (const auto target = Analyzer::direct_target(dis_->handle, *bin_, *insn,
+    if (const auto target = Analyzer::direct_target(*bin_, *insn,
                                                     insn_it->second.seg);
         target && name_at(*target) == name)
         return target;

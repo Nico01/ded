@@ -29,6 +29,7 @@ struct GuiOptions {
     bool recursive = true;
     bool no_unpack = false;
     QString syntax = "intel"; // intel, masm or att
+    QString disasm = "capstone"; // capstone or zydis (build permitting)
     QStringList sig_files;
     QStringList proto_files;
     QStringList annot_files; // --annot user annotation files

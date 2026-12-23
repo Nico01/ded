@@ -21,14 +21,27 @@ ded: main.o pipeline.o annot.o core.o options.o binary.o analyzer.o disassembler
 ded-siggen: siggen.o omf.o flirt.o
 	${CXX} ${CXXFLAGS} $^ -o $@ ${LDFLAGS}
 
-%.o: %.cpp
+# Objects depend on a stamp of the build configuration, so that
+# toggling ZYDIS (or changing CXX/CXXFLAGS/LDFLAGS) without a
+# `make clean` rebuilds instead of silently keeping the old
+# objects: `make` then `make ZYDIS=1` must not answer "Nothing
+# to be done" and leave --disasm zydis uncompiled. The stamp is
+# rewritten only when the configuration actually changes, so an
+# unchanged configuration rebuilds nothing.
+.build-config: FORCE
+	@echo '${CXX} ${CXXFLAGS} ${LDFLAGS}' | cmp -s - $@ || \
+		echo '${CXX} ${CXXFLAGS} ${LDFLAGS}' > $@
+
+FORCE:
+
+%.o: %.cpp .build-config
 	${CXX} ${CXXFLAGS} -c $< -o $@
 
 -include *.d
 
-.PHONY: clean test
+.PHONY: clean test FORCE
 clean:
-	rm -f *.o *.d ded ded-siggen
+	rm -f *.o *.d ded ded-siggen .build-config
 	rm -rf tests/build
 
 test: ded

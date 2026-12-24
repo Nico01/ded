@@ -1,0 +1,7 @@
+*.o
+*.d
+.build-config
+/ded
+/ded-siggen
+tests/build/
+build-gui/

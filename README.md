@@ -227,6 +227,18 @@ Note:
 ```
 
 
+#### Building
+
+```
+make
+./ded program.exe
+```
+
+This builds `ded` and `ded-siggen`; `make test` runs the regression
+suite (needs NASM and Python 3). If your default compiler is too old
+for C++26, select a newer one with `CXX`, from the environment or the
+command line, e.g. `CXX=clang++-23 make` or `make CXX=clang++-23`.
+
 #### Dependencies
 * [Capstone Engine](http://www.capstone-engine.org) >= 4.0
 * A C++26 compiler (GCC 14+ or Clang 23+)
@@ -260,9 +272,9 @@ cmake --build build-gui
 ```
 
 Extra dependency: Qt6 Widgets (`qt6-base-dev` on Debian/Ubuntu). The
-GUI target is C++26 like the core; if your default compiler's C++26
-mode is incomplete, configure with a newer one, e.g.
-`-DCMAKE_CXX_COMPILER=clang++`.
+GUI target is C++26 like the core; if your default compiler is too
+old, configure with a newer one, e.g.
+`cmake -S gui -B build-gui -DCMAKE_CXX_COMPILER=clang++-23`.
 
 Headless verification hooks: `ded-gui --dump-state file` prints the
 banner and counts and exits; `ded-gui --screenshot out.png file`

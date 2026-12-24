@@ -12,7 +12,7 @@
 # disabled. The core
 # sources are C++26, so the GUI target is too; with a compiler whose
 # C++26 mode is incomplete, point CMake at a newer one, e.g.
-#   cmake -S gui -B build-gui -DCMAKE_CXX_COMPILER=clang++
+#   cmake -S gui -B build-gui -DCMAKE_CXX_COMPILER=clang++-23
 
 cmake_minimum_required(VERSION 3.20)
 project(ded-gui CXX)

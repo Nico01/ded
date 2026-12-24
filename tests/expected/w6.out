@@ -1,0 +1,23 @@
+; .start:
+0x000100:	 3c 01               	cmp  al, 1
+0x000102:	 74 0a               	je  loc_0x00010e
+0x000104:	 3c 02               	cmp  al, 2
+0x000106:	 74 0b               	je  loc_0x000113
+0x000108:	 ff 16 15 01         	call  word ptr [data_0x000115] ; near pointer at 0x000115 is zero, not followed
+0x00010c:	 ff e3               	jmp  bx
+
+; loc_0x00010e ~ xref: [ '0x000102, je' ]
+0x00010e:	 b8 00 31            	mov  ax, 0x3100
+0x000111:	 cd 21               	int  0x21 ; Terminate and stay resident
+========
+
+; loc_0x000113 ~ xref: [ '0x000106, je' ]
+0x000113:	 cd 27               	int  0x27 ; Terminate and stay resident
+========
+
+; data_0x000115 ~ xref: [ '0x000108, call pointer' ]
+
+; Data:
+;0x000115: 00 00                                           | ..               |
+;File w6.com	 Size 23 (0x17) bytes
+

@@ -1,0 +1,29 @@
+; .start:
+0x000100:	 b4 09               	mov  ah, 9
+0x000102:	 ba 23 01            	mov  dx, str_0x000123
+0x000105:	 cd 21               	int  0x21 ; Display string, string at 0x000123
+0x000107:	 b9 03 00            	mov  cx, 3
+
+; loc_0x00010a ~ xref: [ '0x000110, loop' ]
+0x00010a:	 b4 02               	mov  ah, 2
+0x00010c:	 b2 2a               	mov  dl, 0x2a
+0x00010e:	 cd 21               	int  0x21 ; Character output
+0x000110:	 e2 f8               	loop  loc_0x00010a
+0x000112:	 e8 02 00            	call  sub_0x000117
+0x000115:	 eb 07               	jmp  loc_0x00011e
+
+
+; sub_0x000117 ~ xref: [ '0x000112, call' ]
+0x000117:	 b4 02               	mov  ah, 2
+0x000119:	 b2 21               	mov  dl, 0x21
+0x00011b:	 cd 21               	int  0x21 ; Character output
+0x00011d:	 c3                  	ret
+
+; loc_0x00011e ~ xref: [ '0x000115, jmp' ]
+0x00011e:	 b8 00 4c            	mov  ax, 0x4c00
+0x000121:	 cd 21               	int  0x21 ; Terminate process with return code
+========
+
+; str_0x000123: "hello$" ~ xref: [ '0x000105, int 21h address' ]
+;File t7.com	 Size 41 (0x29) bytes
+

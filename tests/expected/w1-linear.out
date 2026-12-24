@@ -1,0 +1,14 @@
+.start:
+0x000100:	 eb 0c               	jmp  0x10e
+0x000102:	 e8 10 00            	call  0x115
+0x000105:	 eb 20               	jmp  0x127
+0x000107:	 74 30               	je  0x139
+0x000109:	 74 65               	je  0x170
+0x00010b:	 78 74               	js  0x181
+0x00010d:	 24 b4               	and  al, 0xb4
+0x00010f:	 09 ba 02 01         	or  word ptr [bp + si + 0x102], di
+0x000113:	 cd 21               	int  0x21
+0x000115:	 b8 00 4c            	mov  ax, 0x4c00
+0x000118:	 cd 21               	int  0x21
+;File w1.com	 Size 26 (0x1a) bytes
+

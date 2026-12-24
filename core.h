@@ -1,32 +1,33 @@
-#ifndef DED_CORE_H
-#define DED_CORE_H
+#pragma once
 
 #include <cstdint>
+#include <optional>
+#include <vector>
 
-#include "binary.h"
 #include "analyzer.h"
+#include "binary.h"
 #include "disassembler.h"
+#include "lineinfo.h"
 
-/*
-enum class Reg_name {
-    AL, AH, AX, BL, BH, BX, CL, CH, CX, DL, DH, DX, SP, BP, SI, DI, ES, CS, SS, DS
-};
-*/
-
+// What is known about AH and AL inside a block: nothing, until a
+// `mov ah/al/ax, imm` is seen.
 struct Registers {
-    union { struct { uint8_t al; uint8_t ah; }; uint16_t ax; };
-    union { struct { uint8_t bl; uint8_t bh; }; uint16_t bx; };
-    union { struct { uint8_t cl; uint8_t ch; }; uint16_t cx; };
-    union { struct { uint8_t dl; uint8_t dh; }; uint16_t dx; };
+    std::optional<uint8_t> ah;
+    std::optional<uint8_t> al;
 
-//    uint16_t sp, bp, si, di;
-//    uint16_t es, cs, ss, ds;
+    void set_reg(const cs_insn& insn);
+    void invalidate() noexcept { ah.reset(); al.reset(); }
 
-    void set_reg(const cs_insn insn);
+    // 0xff means "unknown" to print_insn_r
+    [[nodiscard]] uint8_t ah_value() const noexcept { return ah.value_or(0xff); }
+    [[nodiscard]] int al_value() const noexcept { return al ? *al : -1; }
 };
 
-
-uint64_t rt_disasm(const Binary& b, Disasm::Disassembler& d, Analyzer::Address& a, std::map<uint64_t, Analyzer::Address>& addr_list);
-void ls_disasm(const Binary& b, Disasm::Disassembler& d);
-
-#endif // DED_CORE_H
+// Print the listing. When `lines` is given it is filled with one
+// LineInfo per printed line (lineinfo.h), so a front end can map
+// lines to file offsets without parsing the text; the command line
+// tool passes nothing and the output is unchanged.
+void rt_print(const Binary& b, const Disasm::Disassembler& d, const Analyzer::Result& r,
+              bool att_syntax, std::vector<LineInfo> *lines = nullptr);
+void ls_disasm(const Binary& b, const Disasm::Disassembler& d,
+               std::vector<LineInfo> *lines = nullptr);

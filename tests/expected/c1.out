@@ -1,0 +1,28 @@
+; .start:
+0x000100:	 ba 1b 01            	mov  dx, str_0x00011b
+0x000103:	 b4 09               	mov  ah, 9
+0x000105:	 cd 21               	int  0x21 ; Display string, string at 0x00011b
+0x000107:	 ba 2b 01            	mov  dx, str_0x00012b
+0x00010a:	 b8 00 3d            	mov  ax, 0x3d00
+0x00010d:	 cd 21               	int  0x21 ; Open file, filename at 0x00012b
+0x00010f:	 ba 34 01            	mov  dx, handler_0x000134
+0x000112:	 b8 21 25            	mov  ax, 0x2521
+0x000115:	 cd 21               	int  0x21 ; Set interrupt vector, int 0x21 handler at 0x000134
+0x000117:	 b4 4c               	mov  ah, 0x4c
+0x000119:	 cd 21               	int  0x21 ; Terminate process with return code
+========
+
+; str_0x00011b: "Hello, world!\r\n$" ~ xref: [ '0x000105, int 21h address' ]
+
+; str_0x00012b: "DATA.TXT\x00" ~ xref: [ '0x00010d, int 21h address' ]
+
+
+; handler_0x000134 (int 0x21) ~ xref: [ '0x000115, set int 0x21 vector' ]
+0x000134:	 50                  	push  ax
+0x000135:	 b4 02               	mov  ah, 2
+0x000137:	 b2 21               	mov  dl, 0x21
+0x000139:	 cd 21               	int  0x21 ; Character output
+0x00013b:	 58                  	pop  ax
+0x00013c:	 cf                  	iret
+;File c1.com	 Size 61 (0x3d) bytes
+

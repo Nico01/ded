@@ -1,0 +1,12 @@
+; .start:
+fff0:0100:	 eb 02               	jmp  loc_fff0:0104
+
+; Data:
+;fff0:0102: 41 42                                           | AB               |
+
+; loc_fff0:0104 ~ xref: [ 'fff0:0100, jmp' ]
+fff0:0104:	 b8 00 4c            	mov  ax, 0x4c00
+fff0:0107:	 cd 21               	int  0x21 ; Terminate process with return code
+========
+;File s2.exe	 Size 41 (0x29) bytes
+

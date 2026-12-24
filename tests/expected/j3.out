@@ -1,0 +1,23 @@
+; .start:
+0x000100:	 01 db               	add  bx, bx
+0x000102:	 ff a7 06 01         	jmp  word ptr [bx + data_0x000106] ; jump table at 0x000106, 3 entries (no range check, guessed) (certain)
+
+; data_0x000106 ~ xref: [ '0x000102, jmp guessed table' ]
+
+; Data:
+;0x000106: 1b 01 1e 01 21 01 74 65 78 74 20 64 61 74 61 20 | ....!.text data  |
+;0x000116: 68 65 72 65 24                                  | here$            |
+
+; loc_0x00011b ~ xref: [ '0x000102, jmp' ]
+0x00011b:	 b2 61               	mov  dl, 0x61
+0x00011d:	 c3                  	ret
+
+; loc_0x00011e ~ xref: [ '0x000102, jmp' ]
+0x00011e:	 b2 62               	mov  dl, 0x62
+0x000120:	 c3                  	ret
+
+; loc_0x000121 ~ xref: [ '0x000102, jmp' ]
+0x000121:	 b2 63               	mov  dl, 0x63
+0x000123:	 c3                  	ret
+;File j3.com	 Size 36 (0x24) bytes
+
